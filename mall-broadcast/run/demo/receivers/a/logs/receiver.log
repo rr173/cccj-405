@@ -1,0 +1,10 @@
+2026-12-02T21:36:39 [zone-a] receiver process started
+2026-12-02T21:36:39 [zone-a] stored license LIC-20261202-0B7DFA55 from sync
+2026-12-02T21:36:40 [zone-a] stored license LIC-20261202-0B7DFA55 from sync
+2026-12-02T21:36:40 [zone-a] stored license LIC-20261202-FF077534 from sync
+2026-12-02T21:36:40 [zone-a] playing S-20261202-DDC810A4 for 1.000s outcome=completed
+2026-12-02T21:36:41 [zone-a] error LINK_UNAVAILABLE: link to service unavailable: [Errno 111] Connection refused
+2026-12-02T21:36:41 [zone-a] error LINK_UNAVAILABLE: link to service unavailable: [Errno 111] Connection refused
+2026-12-02T21:36:45 [zone-a] error STALE_LICENSE: 许可已被中心撤销，不能开始播放
+2026-12-02T21:36:49 [zone-a] receiver process started
+2026-12-02T21:36:49 [zone-a] error STALE_LICENSE: 许可已被中心撤销，不能开始播放

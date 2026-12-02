@@ -1,0 +1,934 @@
+#!/usr/bin/env python3
+"""Store-local broadcast service.
+
+A single Python standard-library HTTP service owns notices, revocable trial
+licenses, playback sessions, final field reports and stable audit numbers.
+
+The important invariant is implemented at the start authorization point:
+once a notice revocation is committed, ``/v1/receiver/start`` rejects every
+license for that notice before any new playback session can be created.  An
+already-started session is never rolled back by revocation; its final report
+still creates the immutable audit record.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import secrets
+import sqlite3
+import sys
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from protocol import (  # noqa: E402
+    ApiError,
+    audit_id,
+    atomic_write_json,
+    hash_object,
+    hash_token,
+    new_id,
+    now,
+    sha256_hex,
+)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS zones (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    token TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS notices (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    text TEXT NOT NULL,
+    target_zones TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    revoked_at REAL,
+    closed_at REAL,
+    revocation_id TEXT
+);
+CREATE TABLE IF NOT EXISTS grants (
+    id TEXT PRIMARY KEY,
+    notice_id TEXT NOT NULL,
+    zone_id TEXT NOT NULL,
+    license_id TEXT NOT NULL,
+    license_token TEXT NOT NULL,
+    epoch INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL,
+    play_seconds REAL NOT NULL,
+    issued_at REAL NOT NULL,
+    expires_at REAL,
+    started_session_id TEXT,
+    revoked_at REAL,
+    revocation_id TEXT,
+    revocation_note TEXT
+);
+CREATE TABLE IF NOT EXISTS capacity_loans (
+    id TEXT PRIMARY KEY,
+    zone_id TEXT NOT NULL,
+    token TEXT NOT NULL,
+    seconds REAL NOT NULL,
+    ttl_seconds REAL NOT NULL,
+    status TEXT NOT NULL,
+    note TEXT,
+    issued_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    consumed_at REAL,
+    session_id TEXT
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    grant_id TEXT NOT NULL,
+    notice_id TEXT NOT NULL,
+    zone_id TEXT NOT NULL,
+    license_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    clip_seconds REAL NOT NULL,
+    authorized_seconds REAL NOT NULL,
+    started_at REAL NOT NULL,
+    deadline_at REAL NOT NULL,
+    local_started_at REAL,
+    local_finished_at REAL,
+    finished_at REAL,
+    outcome TEXT,
+    fact_id TEXT,
+    fact_sha256 TEXT,
+    fact_json TEXT,
+    report_json TEXT,
+    audit_no TEXT,
+    capacity_loan_id TEXT
+);
+CREATE TABLE IF NOT EXISTS audits (
+    audit_no TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL UNIQUE,
+    notice_id TEXT NOT NULL,
+    zone_id TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    text_sha256 TEXT NOT NULL,
+    fact_sha256 TEXT NOT NULL,
+    revocation_after_start INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS revocations (
+    id TEXT PRIMARY KEY,
+    notice_id TEXT,
+    scope TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reason TEXT,
+    created_at REAL NOT NULL,
+    committed_at REAL NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS preloads (
+    id TEXT PRIMARY KEY,
+    notice_id TEXT NOT NULL,
+    zone_id TEXT NOT NULL,
+    bundle_json TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    type TEXT NOT NULL,
+    aggregate_id TEXT,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS http_requests (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    zone_id TEXT,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    status INTEGER NOT NULL
+);
+"""
+
+
+class Store:
+    def __init__(self, state_dir: str | Path, admin_token: str, zone_tokens: dict[str, str]):
+        self.dir = Path(state_dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.dir / "service.sqlite3"
+        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.executescript(SCHEMA)
+        self.conn.commit()
+        try:
+            self.db_path.chmod(0o600)
+        except OSError:
+            pass
+
+        self.admin_token_hash = hash_token(admin_token)
+        self.set_meta("admin_token_hash", self.admin_token_hash)
+        if self.get_meta("business_open") is None:
+            self.set_meta("business_open", "1")
+
+        for zone_id, token in zone_tokens.items():
+            label = zone_id
+            self.conn.execute(
+                "INSERT INTO zones(id,label,token) VALUES(?,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET token=excluded.token",
+                (zone_id, label, token),
+            )
+        self.conn.commit()
+
+    def close(self) -> None:
+        try:
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.DatabaseError:
+            pass
+        self.conn.close()
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.conn.execute(
+            "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, str(value)),
+        )
+        self.conn.commit()
+
+    def get_meta(self, key: str) -> str | None:
+        row = self.conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    @property
+    def business_open(self) -> bool:
+        return self.get_meta("business_open") == "1"
+
+    def event(self, event_type: str, aggregate_id: str | None, payload: dict[str, Any]) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO events(ts,type,aggregate_id,payload_json) VALUES(?,?,?,?)",
+            (now(), event_type, aggregate_id, json.dumps(payload, ensure_ascii=False)),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def record_http(self, zone_id: str | None, method: str, path: str, status: int) -> None:
+        self.conn.execute(
+            "INSERT INTO http_requests(ts,zone_id,method,path,status) VALUES(?,?,?,?,?)",
+            (now(), zone_id, method, path[:240], status),
+        )
+        self.conn.commit()
+
+    def http_log(self, limit: int = 200) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT seq,ts,zone_id,method,path,status FROM http_requests ORDER BY seq DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+    def verify_admin(self, token: str | None) -> bool:
+        return bool(token) and secrets.compare_digest(hash_token(token), self.admin_token_hash)
+
+    def authenticate_zone(self, token: str | None) -> sqlite3.Row | None:
+        if not token:
+            return None
+        row = self.conn.execute("SELECT * FROM zones WHERE token=?", (token,)).fetchone()
+        return row
+
+    def zone_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {"id": row["id"], "label": row["label"]}
+
+    def require_zone(self, zone_id: str) -> sqlite3.Row:
+        row = self.conn.execute("SELECT * FROM zones WHERE id=?", (zone_id,)).fetchone()
+        if row is None:
+            raise ApiError(404, "ZONE_NOT_FOUND", f"未知分区: {zone_id}")
+        return row
+
+    def notice_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "title": row["title"],
+            "text": row["text"],
+            "text_sha256": sha256_hex(row["text"]),
+            "target_zones": json.loads(row["target_zones"]),
+            "status": row["status"],
+            "created_at": row["created_at"],
+            "revoked_at": row["revoked_at"],
+            "closed_at": row["closed_at"],
+            "revocation_id": row["revocation_id"],
+        }
+
+    def license_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        notice = self.conn.execute("SELECT * FROM notices WHERE id=?", (row["notice_id"],)).fetchone()
+        return {
+            "type": "mall-trial-play-license/v1",
+            "license_id": row["license_id"],
+            "grant_id": row["id"],
+            "notice_id": row["notice_id"],
+            "zone_id": row["zone_id"],
+            "epoch": row["epoch"],
+            "license_token": row["license_token"],
+            "issued_at": row["issued_at"],
+            "expires_at": row["expires_at"],
+            "play_seconds": row["play_seconds"],
+            "text_sha256": notice["text"] and sha256_hex(notice["text"]) if notice else None,
+            "notice_status": notice["status"] if notice else None,
+            "status": row["status"],
+            "revocation_id": row["revocation_id"],
+            "revoked_at": row["revoked_at"],
+        }
+
+    def loan_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "type": "mall-advance-play-capacity/v1",
+            "capacity_loan_id": row["id"],
+            "zone_id": row["zone_id"],
+            "capacity_token": row["token"],
+            "borrow_seconds": row["seconds"],
+            "ttl_seconds": row["ttl_seconds"],
+            "note": row["note"],
+            "status": row["status"],
+            "issued_at": row["issued_at"],
+            "expires_at": row["expires_at"],
+            "consumed_at": row["consumed_at"],
+            "session_id": row["session_id"],
+        }
+
+    def session_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "session_id": row["id"],
+            "grant_id": row["grant_id"],
+            "notice_id": row["notice_id"],
+            "zone_id": row["zone_id"],
+            "license_id": row["license_id"],
+            "status": row["status"],
+            "clip_seconds": row["clip_seconds"],
+            "authorized_seconds": row["authorized_seconds"],
+            "started_at": row["started_at"],
+            "deadline_at": row["deadline_at"],
+            "local_started_at": row["local_started_at"],
+            "local_finished_at": row["local_finished_at"],
+            "finished_at": row["finished_at"],
+            "outcome": row["outcome"],
+            "fact_id": row["fact_id"],
+            "fact_sha256": row["fact_sha256"],
+            "audit_no": row["audit_no"],
+            "capacity_loan_id": row["capacity_loan_id"],
+        }
+
+    def audit_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        return json.loads(row["payload_json"])
+
+    def create_notice(self, body: dict[str, Any]) -> dict[str, Any]:
+        text = (body.get("text") or "").strip()
+        title = (body.get("title") or "门店短通知").strip()
+        zones = body.get("zones") or []
+        if not text:
+            raise ApiError(400, "INVALID_NOTICE", "通知文本不能为空")
+        if not isinstance(zones, list) or not zones:
+            raise ApiError(400, "INVALID_ZONES", "至少需要一个目标分区")
+        if not self.business_open:
+            raise ApiError(409, "BUSINESS_CLOSED", "门店已关闭，不能创建新的营业广播通知")
+        valid = {r["id"] for r in self.conn.execute("SELECT id FROM zones").fetchall()}
+        unknown = [z for z in zones if z not in valid]
+        if unknown:
+            raise ApiError(400, "UNKNOWN_ZONE", f"未知分区: {unknown}")
+        if len(set(zones)) != len(zones):
+            raise ApiError(400, "DUPLICATE_ZONE", "目标分区重复")
+        nid = new_id("N")
+        ts = now()
+        self.conn.execute(
+            "INSERT INTO notices(id,title,text,target_zones,status,created_at) VALUES(?,?,?,?,?,?)",
+            (nid, title, text, json.dumps(zones, ensure_ascii=False), "active", ts),
+        )
+        self.conn.commit()
+        notice = self.notice_dict(self.conn.execute("SELECT * FROM notices WHERE id=?", (nid,)).fetchone())
+        self.event("NOTICE_CREATED", nid, {"title": title, "zones": zones, "text_sha256": notice["text_sha256"]})
+        return notice
+
+    def issue_permits(self, notice_id: str, body: dict[str, Any]) -> list[dict[str, Any]]:
+        notice_row = self.conn.execute("SELECT * FROM notices WHERE id=?", (notice_id,)).fetchone()
+        if notice_row is None:
+            raise ApiError(404, "NOTICE_NOT_FOUND", f"通知不存在: {notice_id}")
+        notice = self.notice_dict(notice_row)
+        if notice["status"] == "revoked":
+            raise ApiError(409, "NOTICE_REVOKED", "通知已撤销，不能再签发试播许可")
+        if not self.business_open:
+            raise ApiError(409, "BUSINESS_CLOSED", "营业已关闭，不能签发新许可")
+
+        requested = body.get("zones") or notice["target_zones"]
+        targets = notice["target_zones"]
+        bad = [z for z in requested if z not in targets]
+        if bad:
+            raise ApiError(400, "ZONE_NOT_TARGET", f"分区不在通知目标内: {bad}")
+        ttl = float(body.get("license_ttl_seconds", 3600))
+        play_seconds = float(body.get("play_seconds", 1.0))
+        if ttl < 0 or play_seconds <= 0 or play_seconds > 300:
+            raise ApiError(400, "INVALID_DURATION", "时长参数非法")
+
+        permits: list[dict[str, Any]] = []
+        ts = now()
+        for zone_id in requested:
+            self.require_zone(zone_id)
+            grant_id = new_id("G")
+            license_id = new_id("LIC")
+            token = secrets.token_urlsafe(24)
+            expires_at = ts + ttl if ttl > 0 else None
+            self.conn.execute(
+                "INSERT INTO grants(id,notice_id,zone_id,license_id,license_token,epoch,status,"
+                "play_seconds,issued_at,expires_at) VALUES(?,?,?,?,?,1,'issued',?,?,?)",
+                (grant_id, notice_id, zone_id, license_id, token, play_seconds, ts, expires_at),
+            )
+            row = self.conn.execute("SELECT * FROM grants WHERE id=?", (grant_id,)).fetchone()
+            license = self.license_dict(row)
+            permits.append({"grant_id": grant_id, "zone_id": zone_id, "license": license})
+        self.conn.commit()
+        self.event("TRIAL_PERMITS_ISSUED", notice_id, {"permits": [p["grant_id"] for p in permits]})
+        return permits
+
+    def create_capacity_loan(self, body: dict[str, Any]) -> dict[str, Any]:
+        zone_id = body.get("zone_id")
+        self.require_zone(zone_id)
+        seconds = float(body.get("seconds", 2.0))
+        ttl = float(body.get("ttl_seconds", 30.0))
+        if seconds <= 0 or seconds > 3600 or ttl <= 0 or ttl > 86400:
+            raise ApiError(400, "INVALID_CAPACITY", "借用时长或有效期限非法")
+        loan_id = new_id("CAP")
+        token = "cap_" + secrets.token_urlsafe(20)
+        ts = now()
+        self.conn.execute(
+            "INSERT INTO capacity_loans(id,zone_id,token,seconds,ttl_seconds,status,note,"
+            "issued_at,expires_at) VALUES(?,?,?,?,?,'available',?,?,?)",
+            (loan_id, zone_id, token, seconds, ttl, body.get("note", ""), ts, ts + ttl),
+        )
+        self.conn.commit()
+        row = self.conn.execute("SELECT * FROM capacity_loans WHERE id=?", (loan_id,)).fetchone()
+        loan = self.loan_dict(row)
+        self.event("ADVANCE_CAPACITY_LOANED", zone_id, {"loan_id": loan_id, "seconds": seconds, "ttl": ttl})
+        return loan
+
+    def create_preload_bundle(self, notice_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        notice_row = self.conn.execute("SELECT * FROM notices WHERE id=?", (notice_id,)).fetchone()
+        if notice_row is None:
+            raise ApiError(404, "NOTICE_NOT_FOUND", f"通知不存在: {notice_id}")
+        notice = self.notice_dict(notice_row)
+        zone_id = body.get("zone_id")
+        self.require_zone(zone_id)
+        if zone_id not in notice["target_zones"]:
+            raise ApiError(400, "ZONE_NOT_TARGET", "预载分区不是该通知目标")
+
+        bundle: dict[str, Any] = {
+            "type": "mall-offline-preload/v1",
+            "bundle_id": new_id("BUNDLE"),
+            "created_at": now(),
+            "zone_id": zone_id,
+            "notice": notice,
+            "delivery": "offline-private-inbox",
+        }
+        if body.get("include_license"):
+            grant_id = body.get("grant_id")
+            if grant_id:
+                grow = self.conn.execute("SELECT * FROM grants WHERE id=? AND zone_id=? AND notice_id=?",
+                                         (grant_id, zone_id, notice_id)).fetchone()
+            else:
+                grow = self.conn.execute(
+                    "SELECT * FROM grants WHERE notice_id=? AND zone_id=? ORDER BY issued_at DESC LIMIT 1",
+                    (notice_id, zone_id),
+                ).fetchone()
+            if grow is None:
+                raise ApiError(409, "LICENSE_NOT_AVAILABLE", "该分区尚无试播许可可放入预载包")
+            bundle["license"] = self.license_dict(grow)
+        if body.get("capacity_loan_id"):
+            lrow = self.conn.execute("SELECT * FROM capacity_loans WHERE id=? AND zone_id=?",
+                                     (body["capacity_loan_id"], zone_id)).fetchone()
+            if lrow is None:
+                raise ApiError(404, "CAPACITY_NOT_FOUND", "借用能力不存在或不属于该分区")
+            bundle["capacity_loan"] = self.loan_dict(lrow)
+
+        self.conn.execute(
+            "INSERT INTO preloads(id,notice_id,zone_id,bundle_json,created_at) VALUES(?,?,?,?,?)",
+            (bundle["bundle_id"], notice_id, zone_id, json.dumps(bundle, ensure_ascii=False), bundle["created_at"]),
+        )
+        self.conn.commit()
+        self.event("NOTICE_PRELOADED", notice_id, {"bundle_id": bundle["bundle_id"], "zone_id": zone_id})
+        return bundle
+
+    def revoke_notice(self, notice_id: str, reason: str = "center revocation") -> dict[str, Any]:
+        notice_row = self.conn.execute("SELECT * FROM notices WHERE id=?", (notice_id,)).fetchone()
+        if notice_row is None:
+            raise ApiError(404, "NOTICE_NOT_FOUND", f"通知不存在: {notice_id}")
+        notice = self.notice_dict(notice_row)
+
+        if notice["status"] == "revoked" and notice["revocation_id"]:
+            rev = self.conn.execute("SELECT * FROM revocations WHERE id=?", (notice["revocation_id"],)).fetchone()
+            return {
+                "ok": True,
+                "idempotent": True,
+                "revocation": json.loads(rev["payload_json"]) if rev else {"id": notice["revocation_id"]},
+                "notice": notice,
+                "revoked_grants": [],
+                "protected_sessions": [],
+            }
+
+        rev_id = new_id("R")
+        ts = now()
+        revoked_grants: list[dict[str, Any]] = []
+        protected: list[dict[str, Any]] = []
+        grants = self.conn.execute("SELECT * FROM grants WHERE notice_id=?", (notice_id,)).fetchall()
+        for g in grants:
+            if g["status"] == "issued":
+                self.conn.execute(
+                    "UPDATE grants SET status='revoked',revoked_at=?,revocation_id=?,revocation_note=? WHERE id=?",
+                    (ts, rev_id, reason, g["id"]),
+                )
+                revoked_grants.append({"grant_id": g["id"], "zone_id": g["zone_id"], "mode": "block_before_start"})
+            else:
+                # A start has already happened.  Revocation marks the permit but
+                # must not rewrite or delete the playback session/audit path.
+                self.conn.execute(
+                    "UPDATE grants SET revoked_at=?,revocation_id=?,revocation_note=? WHERE id=?",
+                    (ts, rev_id, reason, g["id"]),
+                )
+                sess = self.conn.execute("SELECT id,status,audit_no FROM sessions WHERE grant_id=?",
+                                         (g["id"],)).fetchone()
+                protected.append({
+                    "grant_id": g["id"],
+                    "zone_id": g["zone_id"],
+                    "grant_status_at_revocation": g["status"],
+                    "session_id": sess["id"] if sess else None,
+                    "session_status": sess["status"] if sess else None,
+                    "audit_no": sess["audit_no"] if sess else None,
+                    "protection": "started_playback_audit_immutable",
+                })
+
+        revocation_payload = {
+            "id": rev_id,
+            "notice_id": notice_id,
+            "scope": "notice:all-target-zones",
+            "status": "committed",
+            "reason": reason,
+            "created_at": ts,
+            "committed_at": ts,
+            "linearization_point": ts,
+        }
+        self.conn.execute(
+            "INSERT INTO revocations(id,notice_id,scope,status,reason,created_at,committed_at,payload_json) "
+            "VALUES(?,?,?,'committed',?,?,?,?)",
+            (rev_id, notice_id, "notice:all-target-zones", reason, ts, ts,
+             json.dumps(revocation_payload, ensure_ascii=False)),
+        )
+        self.conn.execute(
+            "UPDATE notices SET status='revoked',revoked_at=?,revocation_id=? WHERE id=?",
+            (ts, rev_id, notice_id),
+        )
+        self.conn.commit()
+        self.event("NOTICE_REVOCATION_COMMITTED", notice_id,
+                   {"revocation_id": rev_id, "blocked": len(revoked_grants), "protected": len(protected)})
+        return {
+            "ok": True,
+            "idempotent": False,
+            "revocation": revocation_payload,
+            "notice": self.notice_dict(self.conn.execute("SELECT * FROM notices WHERE id=?", (notice_id,)).fetchone()),
+            "revoked_grants": revoked_grants,
+            "protected_sessions": protected,
+        }
+
+    def close_business(self, reason: str) -> dict[str, Any]:
+        ts = now()
+        rev_id = new_id("R-CLOSE")
+        revoked: list[dict[str, Any]] = []
+        protected: list[dict[str, Any]] = []
+        for g in self.conn.execute("SELECT * FROM grants").fetchall():
+            if g["status"] == "issued":
+                self.conn.execute(
+                    "UPDATE grants SET status='revoked',revoked_at=?,revocation_id=?,revocation_note=? WHERE id=?",
+                    (ts, rev_id, f"business close: {reason}", g["id"]),
+                )
+                revoked.append({"grant_id": g["id"], "zone_id": g["zone_id"], "notice_id": g["notice_id"],
+                                "mode": "block_before_start"})
+            elif g["status"] == "started" and not g["revocation_id"]:
+                # Closing can mark an in-flight permit, but the started session
+                # and its eventual final audit remain protected.
+                self.conn.execute(
+                    "UPDATE grants SET revoked_at=?,revocation_id=?,revocation_note=? WHERE id=?",
+                    (ts, rev_id, f"business close during playback: {reason}", g["id"]),
+                )
+                sess = self.conn.execute("SELECT id,status,audit_no FROM sessions WHERE grant_id=?",
+                                         (g["id"],)).fetchone()
+                protected.append({"grant_id": g["id"], "zone_id": g["zone_id"],
+                                  "session_id": sess["id"] if sess else None,
+                                  "session_status": sess["status"] if sess else None,
+                                  "protection": "started_playback_audit_immutable"})
+        self.conn.execute("UPDATE notices SET status='closed',closed_at=? WHERE status='active'", (ts,))
+        payload = {"id": rev_id, "scope": "business-close:all-zones", "status": "committed",
+                   "reason": reason, "committed_at": ts, "revoked_grants": len(revoked),
+                   "protected_sessions": len(protected)}
+        self.conn.execute(
+            "INSERT INTO revocations(id,notice_id,scope,status,reason,created_at,committed_at,payload_json) "
+            "VALUES(?,NULL,'business-close:all-zones','committed',?,?,?,?)",
+            (rev_id, reason, ts, ts, json.dumps(payload, ensure_ascii=False)),
+        )
+        self.set_meta("business_open", "0")
+        self.event("BUSINESS_CLOSED", "mall", payload)
+        return {"ok": True, "business_open": False, "revocation": payload,
+                "revoked_grants": revoked, "protected_sessions": protected}
+
+    def open_business(self) -> dict[str, Any]:
+        self.set_meta("business_open", "1")
+        self.event("BUSINESS_OPENED", "mall", {"at": now()})
+        return {"ok": True, "business_open": True}
+
+    def receiver_licenses(self, zone: sqlite3.Row) -> list[dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM grants WHERE zone_id=? ORDER BY issued_at", (zone["id"],)).fetchall()
+        return [self.license_dict(r) for r in rows]
+
+    def receiver_bundles(self, zone: sqlite3.Row) -> list[dict[str, Any]]:
+        rows = self.conn.execute("SELECT bundle_json FROM preloads WHERE zone_id=? ORDER BY created_at",
+                                 (zone["id"],)).fetchall()
+        return [json.loads(r["bundle_json"]) for r in rows]
+
+    def start_playback(self, zone: sqlite3.Row, body: dict[str, Any]) -> dict[str, Any]:
+        token = body.get("license_token") or ""
+        if not token:
+            raise ApiError(400, "MISSING_LICENSE_TOKEN", "缺少试播许可令牌")
+        g = self.conn.execute("SELECT * FROM grants WHERE license_token=?", (token,)).fetchone()
+        if g is None:
+            raise ApiError(404, "LICENSE_UNKNOWN", "服务端没有该许可令牌（可能是伪造或旧包）")
+        if g["zone_id"] != zone["id"]:
+            raise ApiError(403, "LICENSE_ZONE_MISMATCH", "许可不属于当前接收器分区")
+
+        notice = self.conn.execute("SELECT * FROM notices WHERE id=?", (g["notice_id"],)).fetchone()
+        if g["status"] == "revoked" or notice["status"] == "revoked" or g["revocation_id"]:
+            raise ApiError(409, "STALE_LICENSE", "许可已被中心撤销，不能开始播放",
+                            {"reason": "revoked", "revocation_id": g["revocation_id"]})
+        if not self.business_open:
+            raise ApiError(409, "BUSINESS_CLOSED", "门店已停止营业，不能开始新播放")
+        if g["status"] != "issued":
+            raise ApiError(409, "STALE_LICENSE", "该许可已经使用或已进入终态，不能重复开始",
+                            {"reason": f"grant_status_{g['status']}"})
+        if g["expires_at"] and now() > float(g["expires_at"]):
+            raise ApiError(409, "LICENSE_EXPIRED", "试播许可已超过有效期")
+
+        loan_row = None
+        loan_id = None
+        if body.get("capacity_token"):
+            loan_row = self.conn.execute("SELECT * FROM capacity_loans WHERE token=?",
+                                         (body["capacity_token"],)).fetchone()
+            if loan_row is None:
+                raise ApiError(404, "CAPACITY_UNKNOWN", "借用播放能力令牌不存在")
+            if loan_row["zone_id"] != zone["id"]:
+                raise ApiError(403, "CAPACITY_ZONE_MISMATCH", "借用能力不属于当前分区")
+            if loan_row["status"] != "available":
+                raise ApiError(409, "CAPACITY_NOT_AVAILABLE", "借用能力已使用或终止")
+            if now() > float(loan_row["expires_at"]):
+                raise ApiError(409, "CAPACITY_EXPIRED", "提前借用的有限时长能力已过期")
+            loan_id = loan_row["id"]
+
+        ts = now()
+        sid = new_id("S")
+        clip_seconds = float(g["play_seconds"])
+        authorized_seconds = float(loan_row["seconds"]) if loan_row else max(clip_seconds + 2.0, 5.0)
+        deadline = ts + authorized_seconds
+        self.conn.execute(
+            "INSERT INTO sessions(id,grant_id,notice_id,zone_id,license_id,status,clip_seconds,"
+            "authorized_seconds,started_at,deadline_at,capacity_loan_id) VALUES(?,?,?,?,?,'started',?,?,?,?,?)",
+            (sid, g["id"], g["notice_id"], zone["id"], g["license_id"], clip_seconds,
+             authorized_seconds, ts, deadline, loan_id),
+        )
+        self.conn.execute("UPDATE grants SET status='started',started_session_id=? WHERE id=?", (sid, g["id"]))
+        if loan_row is not None:
+            self.conn.execute(
+                "UPDATE capacity_loans SET status='consumed',consumed_at=?,session_id=? WHERE id=?",
+                (ts, sid, loan_row["id"]),
+            )
+        self.conn.commit()
+        srow = self.conn.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+        result = self.session_dict(srow)
+        result["server_time"] = ts
+        self.event("PLAYBACK_STARTED", sid, {"notice_id": g["notice_id"], "zone_id": zone["id"],
+                                             "license_id": g["license_id"], "capacity_loan_id": loan_id})
+        return result
+
+    def report_playback(self, zone: sqlite3.Row, sid: str, body: dict[str, Any]) -> dict[str, Any]:
+        s = self.conn.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+        if s is None:
+            raise ApiError(404, "SESSION_NOT_FOUND", f"播放会话不存在: {sid}")
+        if s["zone_id"] != zone["id"]:
+            raise ApiError(403, "SESSION_ZONE_MISMATCH", "会话不属于当前接收器")
+        if s["audit_no"]:
+            a = self.conn.execute("SELECT * FROM audits WHERE audit_no=?", (s["audit_no"],)).fetchone()
+            return {"ok": True, "idempotent": True, "audit": self.audit_dict(a)}
+
+        outcome = body.get("outcome")
+        if outcome not in ("completed", "interrupted"):
+            raise ApiError(400, "INVALID_OUTCOME", "现场结果必须是 completed 或 interrupted")
+        fact = body.get("fact") or {}
+        fact_id = body.get("fact_id") or fact.get("fact_id")
+        fact_hash = body.get("fact_sha256") or fact.get("fact_sha256")
+        if not fact_id or not fact_hash:
+            raise ApiError(400, "MISSING_FIELD_FACT", "最终现场消息必须携带本地事实编号和哈希")
+        recomputed = hash_object({k: v for k, v in fact.items() if k != "fact_sha256"})
+        if recomputed != fact_hash:
+            raise ApiError(409, "FACT_HASH_MISMATCH", "本地播放事实哈希校验失败")
+
+        notice = self.conn.execute("SELECT * FROM notices WHERE id=?", (s["notice_id"],)).fetchone()
+        text_hash = sha256_hex(notice["text"]) if notice else ""
+        if fact.get("text_sha256") and fact["text_sha256"] != text_hash:
+            raise ApiError(409, "TEXT_HASH_MISMATCH", "现场事实中的通知文本哈希不一致")
+
+        grant = self.conn.execute("SELECT * FROM grants WHERE id=?", (s["grant_id"],)).fetchone()
+        rev_after_start = 0
+        if grant and grant["revocation_id"]:
+            rev = self.conn.execute("SELECT committed_at FROM revocations WHERE id=?",
+                                    (grant["revocation_id"],)).fetchone()
+            if rev and float(rev["committed_at"]) >= float(s["started_at"]):
+                rev_after_start = 1
+
+        audit_no = audit_id()
+        ts = now()
+        audit_payload = {
+            "audit_no": audit_no,
+            "session_id": sid,
+            "grant_id": s["grant_id"],
+            "notice_id": s["notice_id"],
+            "zone_id": s["zone_id"],
+            "outcome": outcome,
+            "stable": True,
+            "text_sha256": text_hash,
+            "fact_id": fact_id,
+            "fact_sha256": fact_hash,
+            "local_started_at": body.get("local_started_at") or fact.get("local_started_at"),
+            "local_finished_at": body.get("local_finished_at") or fact.get("local_finished_at"),
+            "revocation_after_start": bool(rev_after_start),
+            "revocation_id": grant["revocation_id"] if grant else None,
+            "received_at": ts,
+        }
+        self.conn.execute(
+            "INSERT INTO audits(audit_no,session_id,notice_id,zone_id,outcome,text_sha256,"
+            "fact_sha256,revocation_after_start,created_at,payload_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (audit_no, sid, s["notice_id"], s["zone_id"], outcome, text_hash, fact_hash,
+             rev_after_start, ts, json.dumps(audit_payload, ensure_ascii=False)),
+        )
+        self.conn.execute(
+            "UPDATE sessions SET status=?,outcome=?,finished_at=?,fact_id=?,fact_sha256=?,"
+            "fact_json=?,report_json=?,audit_no=? WHERE id=?",
+            (outcome, outcome, ts, fact_id, fact_hash,
+             json.dumps(fact, ensure_ascii=False),
+             json.dumps(body, ensure_ascii=False), audit_no, sid),
+        )
+        # Playback has reached a final field state.  Preserve revocation marker
+        # columns while moving the grant lifecycle to its terminal outcome.
+        self.conn.execute("UPDATE grants SET status=? WHERE id=?", (outcome, s["grant_id"]))
+        self.conn.commit()
+        self.event("AUDIT_NUMBER_ISSUED", audit_no, {"session_id": sid, "outcome": outcome,
+                                                     "revocation_after_start": bool(rev_after_start)})
+        return {"ok": True, "idempotent": False, "audit": audit_payload}
+
+    def overview(self) -> dict[str, Any]:
+        notices = [self.notice_dict(r) for r in self.conn.execute("SELECT * FROM notices ORDER BY created_at")]
+        grants = [self.license_dict(r) for r in self.conn.execute("SELECT * FROM grants ORDER BY issued_at")]
+        sessions = [self.session_dict(r) for r in self.conn.execute("SELECT * FROM sessions ORDER BY started_at")]
+        audits = [self.audit_dict(r) for r in self.conn.execute(
+            "SELECT payload_json FROM audits ORDER BY created_at")]
+        loans = [self.loan_dict(r) for r in self.conn.execute("SELECT * FROM capacity_loans ORDER BY issued_at")]
+        revocations = [json.loads(r["payload_json"]) for r in
+                       self.conn.execute("SELECT payload_json FROM revocations ORDER BY created_at")]
+        return {
+            "ok": True,
+            "business_open": self.business_open,
+            "zones": [dict(r) for r in self.conn.execute("SELECT id,label FROM zones ORDER BY id")],
+            "notices": notices,
+            "grants": grants,
+            "capacity_loans": loans,
+            "sessions": sessions,
+            "audits": audits,
+            "revocations": revocations,
+        }
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "MallBroadcast/1.0"
+    protocol_version = "HTTP/1.1"
+
+    store: Store
+    auth_zone: sqlite3.Row | None = None
+    response_status = 200
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        # Keep stderr concise; structured request records are in SQLite.
+        print(f"[service-http] {self.address_string()} {fmt % args}", flush=True)
+
+    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        self.response_status = status
+        data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _bearer(self) -> str | None:
+        header = self.headers.get("Authorization", "")
+        if header.startswith("Bearer "):
+            return header[7:].strip()
+        return None
+
+    def _read_body(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ApiError(400, "INVALID_JSON", f"请求体不是合法 JSON: {exc}")
+        if not isinstance(value, dict):
+            raise ApiError(400, "INVALID_BODY", "请求体必须是 JSON 对象")
+        return value
+
+    def _handle(self, method: str) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        body = self._read_body() if method == "POST" else {}
+        store = self.store
+
+        if path == "/health" and method == "GET":
+            self._send_json(200, {"ok": True, "service": "mall-broadcast", "business_open": store.business_open,
+                                  "time": now()})
+            return
+
+        if path.startswith("/admin/"):
+            if not store.verify_admin(self._bearer()):
+                raise ApiError(401, "ADMIN_UNAUTHORIZED", "管理令牌无效")
+            if path == "/admin/overview" and method == "GET":
+                self._send_json(200, store.overview())
+            elif path == "/admin/request-log" and method == "GET":
+                self._send_json(200, {"ok": True, "requests": store.http_log()})
+            elif path == "/admin/notices" and method == "POST":
+                self._send_json(201, {"ok": True, "notice": store.create_notice(body)})
+            elif len(parts := path.strip("/").split("/")) == 4 and parts[:2] == ["admin", "notices"] and parts[3] == "permits" and method == "POST":
+                self._send_json(201, {"ok": True, "permits": store.issue_permits(parts[2], body)})
+            elif len(parts) == 4 and parts[:2] == ["admin", "notices"] and parts[3] == "preload" and method == "POST":
+                self._send_json(201, {"ok": True, "bundle": store.create_preload_bundle(parts[2], body)})
+            elif len(parts) == 4 and parts[:2] == ["admin", "notices"] and parts[3] == "revoke" and method == "POST":
+                self._send_json(200, store.revoke_notice(parts[2], body.get("reason", "center revocation")))
+            elif path == "/admin/capacity-loans" and method == "POST":
+                self._send_json(201, {"ok": True, "loan": store.create_capacity_loan(body)})
+            elif path == "/admin/business/close" and method == "POST":
+                self._send_json(200, store.close_business(body.get("reason", "营业关闭")))
+            elif path == "/admin/business/open" and method == "POST":
+                self._send_json(200, store.open_business())
+            else:
+                raise ApiError(404, "ADMIN_ROUTE_NOT_FOUND", f"未知管理路由: {method} {path}")
+            return
+
+        if path.startswith("/v1/receiver/"):
+            zone = store.authenticate_zone(self._bearer())
+            if zone is None:
+                raise ApiError(401, "RECEIVER_UNAUTHORIZED", "接收器分区令牌无效")
+            self.auth_zone = zone
+            if path == "/v1/receiver/licenses" and method == "GET":
+                self._send_json(200, {"ok": True, "zone": store.zone_dict(zone),
+                                      "licenses": store.receiver_licenses(zone)})
+            elif path == "/v1/receiver/preloads" and method == "GET":
+                self._send_json(200, {"ok": True, "bundles": store.receiver_bundles(zone)})
+            elif path == "/v1/receiver/start" and method == "POST":
+                self._send_json(201, {"ok": True, "session": store.start_playback(zone, body)})
+            elif len(parts := path.strip("/").split("/")) == 5 and parts[:3] == ["v1", "receiver", "sessions"] and parts[4] == "report" and method == "POST":
+                self._send_json(200, store.report_playback(zone, parts[3], body))
+            else:
+                raise ApiError(404, "RECEIVER_ROUTE_NOT_FOUND", f"未知接收器路由: {method} {path}")
+            return
+
+        raise ApiError(404, "ROUTE_NOT_FOUND", f"未知路由: {method} {path}")
+
+    def do_GET(self) -> None:
+        self._dispatch("GET")
+
+    def do_POST(self) -> None:
+        self._dispatch("POST")
+
+    def _dispatch(self, method: str) -> None:
+        try:
+            self._handle(method)
+        except ApiError as exc:
+            try:
+                self._send_json(exc.status, exc.to_payload())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        except Exception as exc:  # noqa: BLE001 - simulation service must report JSON
+            traceback.print_exc()
+            try:
+                self._send_json(500, ApiError(500, "INTERNAL", str(exc)).to_payload())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        finally:
+            zone_id = self.auth_zone["id"] if self.auth_zone is not None else None
+            try:
+                self.store.record_http(zone_id, method, urlparse(self.path).path, self.response_status)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def build_server(args: argparse.Namespace) -> tuple[ThreadingHTTPServer, Store]:
+    zone_tokens: dict[str, str] = {}
+    for item in args.zone_token:
+        if "=" not in item:
+            raise SystemExit("--zone-token must be zone-id=token")
+        zid, token = item.split("=", 1)
+        zone_tokens[zid] = token
+    store = Store(args.state_dir, args.admin_token, zone_tokens)
+
+    handler = type("BoundHandler", (Handler,), {"store": store})
+    httpd = ThreadingHTTPServer((args.host, args.port), handler)
+    httpd.daemon_threads = True
+    return httpd, store
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Mall store-local broadcast service")
+    parser.add_argument("--state-dir", required=True)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--admin-token", required=True)
+    parser.add_argument("--zone-token", action="append", default=[], help="zone-id=token")
+    args = parser.parse_args()
+
+    httpd, store = build_server(args)
+    actual_port = httpd.server_address[1]
+    info = {
+        "type": "service_ready",
+        "pid": os.getpid(),
+        "host": args.host,
+        "port": actual_port,
+        "url": f"http://{args.host}:{actual_port}",
+        "state_dir": str(Path(args.state_dir).resolve()),
+        "started_at": now(),
+    }
+    atomic_write_json(Path(args.state_dir) / "service.json", info, mode=0o644)
+    print(json.dumps(info, ensure_ascii=False), flush=True)
+
+    def _graceful_stop(signum: int, frame: object) -> None:  # noqa: ARG001
+        raise KeyboardInterrupt
+
+    import signal
+    signal.signal(signal.SIGTERM, _graceful_stop)
+    try:
+        httpd.serve_forever(poll_interval=0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+        store.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
