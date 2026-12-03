@@ -19,8 +19,9 @@
 
 ```bash
 cd /workspace/mall-broadcast
-./run_tests.sh      # 3 个服务协议集成测试，包括中断回报和重启持久化
-./run_demo.sh       # 完整顺序样例 + 60 项自动断言
+./run_tests.sh        # 3 个服务协议集成测试，包括中断回报和重启持久化
+./run_demo.sh         # 完整顺序样例 + 60 项自动断言
+./run_slot_demo.sh    # 时段域 12 个单元测试 + 时段分配/转授/订位/收回 HTTP 样例 42 项断言
 ```
 
 最近一次完整运行结果：
@@ -28,6 +29,14 @@ cd /workspace/mall-broadcast
 ```text
 RESULT 0 60 60 0
 全部顺序与不变量断言通过。
+```
+
+时段 HTTP 样例（`./run_slot_demo.sh`）最近一次结果：
+
+```text
+Ran 12 tests ... OK
+RESULT 0 42 42 0
+全部时段分配/转授/订位/收回断言通过。
 ```
 
 运行产物位于 `run/demo/`：
@@ -206,17 +215,89 @@ POST /admin/capacity-loans
 - 向重启后的甲错发营业关闭前的旧许可，服务端返回 `STALE_LICENSE`，且不创建会话；
 - 检查三个接收器 PID、命令行、环境、私有事实文件和最终五条审计。
 
+## 未来口播时段：分配、转授、订位与收回
+
+在同一个门店服务（同一 SQLite、同一 HTTP 进程与管理令牌）内新增了时段域。库存沿用**现有分区**（`zone-a/b/c`）和**整数分钟半开区间** `[start, end)`，示例直接使用分钟坐标。所有区间以稀疏区间表（见 `intervals.py`）存储和运算，处理与存储只随实际涉及的**边界数**变化，不按分钟展开；样例包含一个一千万分钟的超长时段，只占一个区间行。
+
+### 权属模型
+
+```text
+运营登记初始分配（root，互不重叠，登记持有人）
+   └─ 转授 delegation（持有人把某来源下尚未订出/转授的时段交给接手人）
+         └─ 转授 delegation …（代理商可继续分给商户，层数不限）
+```
+
+- 转授后该范围归接手方使用，原持有人不能再订或再转；
+- 一笔订位可覆盖多个分区、多个时段，甚至跨越来自**不同转授**的相邻时段，但只有所选范围**全部**在自己手上且未被订走才整单受理，否则整单拒绝并返回缺口；
+- 未正式确认（`held`）的订位可主动撤单，空出的时段仍归当时有权使用的人；
+- 正式确认（`confirmed`）后占用范围固定；之后即使上游收回，该占用继续保留，仍可在库存查询中看到；
+- 收回只沿指定转授的来路生效：所选范围必须全部仍属该笔转授的有效范围，否则整次拒绝；从其他转授获得的时段不受影响；
+- 落在收回范围内的 `held` 订位只要有一部分相交就**整笔取消**（记录 `cancel_reason=reclaimed` 与对应收回编号），其余部分按未被本次收回的权属释放；已确认订位照常保留；
+- 上游已收回的范围不能靠下游撤单或重复收回重新取得。
+
+收回的实现不改写历史：每笔转授保留不可变的 `original_segments`，每次收回只追加一条 `slot_reclaims` 并并入该转授的 `reclaimed_segments`；一笔转授的**有效范围** = 原始范围减去它自身及所有祖先转授的收回范围，因此一次收回会连同各层下游权限一起失效，而已确认订位的占用是独立保留的。
+
+### 写操作与幂等
+
+所有写操作都要求 `operation_id`：同编号同内容重送返回原结果（响应带 `"idempotent": true`，时段数组顺序不同也视为同内容）；同编号异参复用返回 `409 OPERATION_ID_CONFLICT`。进程内写锁加每命令一个 SQLite 事务，使并发的收回/转授/订位总能按一个合法顺序解释；状态在响应前落盘，服务重启后仍可查询、继续办理并重放旧操作编号。
+
+### HTTP 接口（均在管理令牌下，运营沿用管理权限代持有人办理）
+
+| 方法与路径 | 作用 |
+| --- | --- |
+| `POST /admin/slots/initial` | 登记互不重叠的初始时段及持有人 |
+| `POST /admin/slots/delegate` | 持有人把来源 `source_grant_id` 下部分可用时段转授给 `to_holder` |
+| `POST /admin/slots/bookings` | 提交一笔可跨分区/跨转授的订位（整单受理） |
+| `POST /admin/slots/bookings/{id}/withdraw` | 撤掉未确认订位 |
+| `POST /admin/slots/bookings/{id}/confirm` | 正式确认订位，固定占用 |
+| `POST /admin/slots/reclaim` | 转授人收回自己某笔转授的部分范围 |
+| `GET  /admin/slots/grants` | 全部初始分配/转授（含 original/reclaimed/effective/available）与收回记录 |
+| `GET  /admin/slots/bookings?status=` | 订位清单，可按 held/confirmed/cancelled 过滤 |
+| `GET  /admin/slots/bookings/{id}` | 单笔订位最终状态与取消原因 |
+| `GET  /admin/slots/holders?holder=` | 某持有人当前在手持有时段、可订时段、转授与订位 |
+| `GET  /admin/slots/inventory?zone_id=&start=&end=` | 窗口内当前持有人、各持有人可订时段及仍占用的订位 |
+
+登记与转授请求示例：
+
+```http
+POST /admin/slots/delegate
+Authorization: Bearer <admin-token>
+{
+  "operation_id": "OP-DEL-1",
+  "source_grant_id": "SG-...",
+  "from_holder": "holder-investment-team",
+  "to_holder": "holder-agent-a",
+  "segments": [
+    {"zone_id": "zone-a", "start": 100, "end": 160},
+    {"zone_id": "zone-b", "start": 0, "end": 40}
+  ]
+}
+```
+
+`slot_demo.py` 是可直接运行的 HTTP 样例（自动起停服务，产物在 `run/slot-demo/`，断言记录在 `slot-demo-result.json`），其中专门覆盖：
+
+1. **跨转授订位后发生部分收回**：商户一笔订位跨越两笔不同转授的相邻时段并正式确认，随后其中一笔转授被部分收回——确认订位完整保留并继续占用原时段，被收回方不能在该部分重复订位，范围沿来路回到转授人；
+2. **被收回范围有正式确认订位**：确认订位出现在 `pinned_confirmed_bookings` 且库存查询仍能看到占用；同时另有一笔 `held` 订位被整笔取消，可查到最终状态 `cancelled`、`cancel_reason=reclaimed` 和收回编号；
+3. 并发订位/转授/收回的线性化、服务重启持久化、异参复用拒绝，以及一千万分钟稀疏时段的边界级存储。
+
+原通知试播与审计入口完全保留，`/admin/overview` 同时返回原通知数据与 `slot_grants`/`slot_reclaims`/`slot_bookings`，HTTP 请求审计仍写入 `http_requests`。
+
 ## 代码文件
 
 | 文件 | 作用 |
 | --- | --- |
 | `protocol.py` | ID、时间、JSON 规范化、SHA-256、原子写文件和 API 错误 |
-| `service.py` | HTTP 服务、SQLite 持久化、许可/会话/审计/撤销/营业状态 API |
+| `intervals.py` | 整数分钟半开区间的稀疏集合运算（规范化/并/交/差/包含），只按边界展开 |
+| `slots.py` | 时段域：初始分配、多层转授、整单订位、撤单/确认、带权属与订位语义的收回、幂等与查询 |
+| `service.py` | HTTP 服务、SQLite 持久化、许可/会话/审计/撤销/营业状态 API 与时段 API |
+| `slot_demo.py` | 时段分配/转授/订位/收回的真实 HTTP 顺序样例与 42 项断言 |
+| `tests/test_slots.py` | 区间运算与时段域（收回层级、确认占用、held 整笔取消、来源隔离、幂等）单元测试 |
 | `link_gate.py` | 每个接收器一条的 TCP 转发闸门，支持 `down`/`up`/`status` |
 | `receiver.py` | 独立接收器进程、stdin JSON 命令、本地事实、inbox、能力到期监视和回报 |
 | `simulate.py` | 编排全部进程、时序、场景和 59 项断言 |
 | `tests/test_service_flow.py` | 中断回报、撤销阻断、已开始会话保护和重启持久化测试 |
 | `run_demo.sh` | 一键完整演示 |
+| `run_slot_demo.sh` | 一键时段单元测试 + HTTP 样例 |
 | `run_tests.sh` | 一键运行集成测试 |
 
 ## 手动启动组件

@@ -19,11 +19,12 @@ import os
 import secrets
 import sqlite3
 import sys
+import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -37,6 +38,7 @@ from protocol import (  # noqa: E402
     now,
     sha256_hex,
 )
+from slots import SlotStore  # noqa: E402
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -164,6 +166,12 @@ class Store:
         self.db_path = self.dir / "service.sqlite3"
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        # One shared connection is used by every HTTP worker thread, so every
+        # mutating transaction takes this process-wide write lock.  Reads stay
+        # lock-free (WAL allows them concurrently), while all writes — notices,
+        # playback sessions and slot operations — are linearised into one legal
+        # serial order.
+        self.write_lock = threading.RLock()
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(SCHEMA)
@@ -186,6 +194,10 @@ class Store:
                 (zone_id, label, token),
             )
         self.conn.commit()
+
+        # Future broadcast-slot allocation/delegation/booking subsystem.
+        # Shares the host write lock and SQLite connection.
+        self.slots = SlotStore(self.conn, self.event, lock=self.write_lock)
 
     def close(self) -> None:
         try:
@@ -738,6 +750,7 @@ class Store:
         loans = [self.loan_dict(r) for r in self.conn.execute("SELECT * FROM capacity_loans ORDER BY issued_at")]
         revocations = [json.loads(r["payload_json"]) for r in
                        self.conn.execute("SELECT payload_json FROM revocations ORDER BY created_at")]
+        slot_view = self.slots.list_grants()
         return {
             "ok": True,
             "business_open": self.business_open,
@@ -748,7 +761,47 @@ class Store:
             "sessions": sessions,
             "audits": audits,
             "revocations": revocations,
+            "slot_grants": slot_view["grants"],
+            "slot_reclaims": slot_view["reclaims"],
+            "slot_bookings": self.slots.list_bookings()["bookings"],
         }
+
+
+# Every method that mutates SQLite runs under the process-wide write lock so
+# concurrent HTTP workers can never interleave statements on the shared
+# connection.  RLock keeps nested calls (e.g. a command that also emits an
+# event) safe.  Read-only methods are intentionally left untouched.
+_MUTATING_STORE_METHODS = (
+    "set_meta",
+    "event",
+    "record_http",
+    "create_notice",
+    "issue_permits",
+    "create_capacity_loan",
+    "create_preload_bundle",
+    "revoke_notice",
+    "close_business",
+    "open_business",
+    "start_playback",
+    "report_playback",
+)
+
+
+def _serialise_writes() -> None:
+    for name in _MUTATING_STORE_METHODS:
+        original = getattr(Store, name)
+
+        def make_wrapper(fn: Any):
+            def wrapper(self: "Store", *args: Any, **kwargs: Any) -> Any:
+                with self.write_lock:
+                    return fn(self, *args, **kwargs)
+            wrapper.__name__ = getattr(fn, "__name__", "wrapped")
+            return wrapper
+
+        setattr(Store, name, make_wrapper(original))
+
+
+_serialise_writes()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -825,6 +878,42 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, store.close_business(body.get("reason", "营业关闭")))
             elif path == "/admin/business/open" and method == "POST":
                 self._send_json(200, store.open_business())
+
+            # ---- Future broadcast-slot allocation / booking -------------
+            elif path == "/admin/slots/initial" and method == "POST":
+                self._send_json(201, store.slots.register_initial(body))
+            elif path == "/admin/slots/delegate" and method == "POST":
+                self._send_json(201, store.slots.delegate(body))
+            elif path == "/admin/slots/bookings" and method == "POST":
+                self._send_json(201, store.slots.book(body))
+            elif len(parts := path.strip("/").split("/")) == 5 and parts[:3] == ["admin", "slots", "bookings"] and parts[4] == "withdraw" and method == "POST":
+                self._send_json(200, store.slots.withdraw(parts[3], body))
+            elif len(parts) == 5 and parts[:3] == ["admin", "slots", "bookings"] and parts[4] == "confirm" and method == "POST":
+                self._send_json(200, store.slots.confirm(parts[3], body))
+            elif path == "/admin/slots/reclaim" and method == "POST":
+                self._send_json(200, store.slots.reclaim(body))
+            elif path == "/admin/slots/grants" and method == "GET":
+                self._send_json(200, store.slots.list_grants())
+            elif path == "/admin/slots/bookings" and method == "GET":
+                q = parse_qs(parsed.query)
+                self._send_json(200, store.slots.list_bookings((q.get("status") or [None])[0]))
+            elif len(parts) == 4 and parts[:3] == ["admin", "slots", "bookings"] and method == "GET":
+                self._send_json(200, store.slots.get_booking(parts[3]))
+            elif path == "/admin/slots/holders" and method == "GET":
+                q = parse_qs(parsed.query)
+                holder = (q.get("holder") or [""])[0]
+                if not holder:
+                    raise ApiError(400, "MISSING_HOLDER", "查询需要 holder 参数")
+                self._send_json(200, store.slots.holder_overview(holder))
+            elif path == "/admin/slots/inventory" and method == "GET":
+                q = parse_qs(parsed.query)
+                try:
+                    zone_id = (q.get("zone_id") or [""])[0]
+                    start = int((q.get("start") or [""])[0])
+                    end = int((q.get("end") or [""])[0])
+                except ValueError as exc:
+                    raise ApiError(400, "INVALID_WINDOW", "需要整数 start/end 分钟坐标") from exc
+                self._send_json(200, store.slots.inventory(zone_id, start, end))
             else:
                 raise ApiError(404, "ADMIN_ROUTE_NOT_FOUND", f"未知管理路由: {method} {path}")
             return

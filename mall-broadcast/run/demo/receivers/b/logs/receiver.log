@@ -1,6 +1,6 @@
-2026-12-02T21:36:39 [zone-b] receiver process started
-2026-12-02T21:36:41 [zone-b] loaded preload bundle BUNDLE-20261202-6EB6ECDE
-2026-12-02T21:36:42 [zone-b] capacity loan CAP-20261202-2A41CCED expired and wrote termination fact TERM-20261202-612008C5
-2026-12-02T21:36:45 [zone-b] trial license LIC-20261202-8F59F5C2 expired unused and wrote termination fact TERM-20261202-78FCCD6A
-2026-12-02T21:36:45 [zone-b] error STALE_LICENSE: 许可已被中心撤销，不能开始播放
-2026-12-02T21:36:45 [zone-b] stored license LIC-20261202-8F59F5C2 from sync
+2026-12-03T00:09:04 [zone-b] receiver process started
+2026-12-03T00:09:07 [zone-b] loaded preload bundle BUNDLE-20261203-5E7B539D
+2026-12-03T00:09:08 [zone-b] capacity loan CAP-20261203-DD2C9F78 expired and wrote termination fact TERM-20261203-05906969
+2026-12-03T00:09:10 [zone-b] trial license LIC-20261203-3F3D6232 expired unused and wrote termination fact TERM-20261203-E7D66DAB
+2026-12-03T00:09:11 [zone-b] error STALE_LICENSE: 许可已被中心撤销，不能开始播放
+2026-12-03T00:09:11 [zone-b] stored license LIC-20261203-3F3D6232 from sync
