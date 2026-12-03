@@ -1,10 +1,10 @@
-2026-12-03T04:08:23 [zone-a] receiver process started
-2026-12-03T04:08:23 [zone-a] stored license LIC-20261203-F8049E18 from sync
-2026-12-03T04:08:24 [zone-a] stored license LIC-20261203-F8049E18 from sync
-2026-12-03T04:08:24 [zone-a] stored license LIC-20261203-FE9D6A86 from sync
-2026-12-03T04:08:24 [zone-a] playing S-20261203-8AFD63C0 for 1.000s outcome=completed
-2026-12-03T04:08:25 [zone-a] error LINK_UNAVAILABLE: link to service unavailable: [Errno 111] Connection refused
-2026-12-03T04:08:25 [zone-a] error LINK_UNAVAILABLE: link to service unavailable: [Errno 111] Connection refused
-2026-12-03T04:08:29 [zone-a] error STALE_LICENSE: 许可已被中心撤销，不能开始播放
-2026-12-03T04:08:33 [zone-a] receiver process started
-2026-12-03T04:08:33 [zone-a] error STALE_LICENSE: 许可已被中心撤销，不能开始播放
+2026-12-03T06:42:01 [zone-a] receiver process started
+2026-12-03T06:42:01 [zone-a] stored license LIC-20261203-66D2724C from sync
+2026-12-03T06:42:02 [zone-a] stored license LIC-20261203-66D2724C from sync
+2026-12-03T06:42:02 [zone-a] stored license LIC-20261203-FC406E22 from sync
+2026-12-03T06:42:02 [zone-a] playing S-20261203-3823F9C0 for 1.000s outcome=completed
+2026-12-03T06:42:03 [zone-a] error LINK_UNAVAILABLE: link to service unavailable: [Errno 111] Connection refused
+2026-12-03T06:42:03 [zone-a] error LINK_UNAVAILABLE: link to service unavailable: [Errno 111] Connection refused
+2026-12-03T06:42:07 [zone-a] error STALE_LICENSE: 许可已被中心撤销，不能开始播放
+2026-12-03T06:42:11 [zone-a] receiver process started
+2026-12-03T06:42:11 [zone-a] error STALE_LICENSE: 许可已被中心撤销，不能开始播放

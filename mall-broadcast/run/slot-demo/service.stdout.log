@@ -1,4 +1,4 @@
-{"type": "service_ready", "pid": 2460, "host": "127.0.0.1", "port": 41101, "url": "http://127.0.0.1:41101", "state_dir": "/workspace/mall-broadcast/run/slot-demo/service", "started_at": 1796271068.3745737}
+{"type": "service_ready", "pid": 1776, "host": "127.0.0.1", "port": 50941, "url": "http://127.0.0.1:50941", "state_dir": "/workspace/mall-broadcast/run/slot-demo/service", "started_at": 1796280060.0990713}
 [service-http] 127.0.0.1 "GET /health HTTP/1.1" 200 -
 [service-http] 127.0.0.1 "POST /admin/slots/initial HTTP/1.1" 201 -
 [service-http] 127.0.0.1 "POST /admin/slots/initial HTTP/1.1" 201 -
@@ -17,28 +17,28 @@
 [service-http] 127.0.0.1 "POST /admin/slots/bookings HTTP/1.1" 201 -
 [service-http] 127.0.0.1 "POST /admin/slots/bookings HTTP/1.1" 409 -
 [service-http] 127.0.0.1 "POST /admin/slots/bookings HTTP/1.1" 201 -
-[service-http] 127.0.0.1 "POST /admin/slots/bookings/SLB-20261203-455917B5/withdraw HTTP/1.1" 200 -
+[service-http] 127.0.0.1 "POST /admin/slots/bookings/SLB-20261203-AC79F3A0/withdraw HTTP/1.1" 200 -
 [service-http] 127.0.0.1 "GET /admin/slots/holders?holder=holder-shop-1 HTTP/1.1" 200 -
 [service-http] 127.0.0.1 "POST /admin/slots/bookings HTTP/1.1" 201 -
-[service-http] 127.0.0.1 "POST /admin/slots/bookings/SLB-20261203-17B82235/confirm HTTP/1.1" 200 -
-[service-http] 127.0.0.1 "POST /admin/slots/bookings/SLB-20261203-17B82235/confirm HTTP/1.1" 200 -
-[service-http] 127.0.0.1 "POST /admin/slots/bookings/SLB-20261203-17B82235/withdraw HTTP/1.1" 409 -
+[service-http] 127.0.0.1 "POST /admin/slots/bookings/SLB-20261203-F5E8C3DF/confirm HTTP/1.1" 200 -
+[service-http] 127.0.0.1 "POST /admin/slots/bookings/SLB-20261203-F5E8C3DF/confirm HTTP/1.1" 200 -
+[service-http] 127.0.0.1 "POST /admin/slots/bookings/SLB-20261203-F5E8C3DF/withdraw HTTP/1.1" 409 -
 [service-http] 127.0.0.1 "POST /admin/slots/reclaim HTTP/1.1" 200 -
-[service-http] 127.0.0.1 "GET /admin/slots/bookings/SLB-20261203-17B82235 HTTP/1.1" 200 -
+[service-http] 127.0.0.1 "GET /admin/slots/bookings/SLB-20261203-F5E8C3DF HTTP/1.1" 200 -
 [service-http] 127.0.0.1 "GET /admin/slots/inventory?zone_id=zone-a&start=100&end=200 HTTP/1.1" 200 -
 [service-http] 127.0.0.1 "POST /admin/slots/bookings HTTP/1.1" 409 -
 [service-http] 127.0.0.1 "POST /admin/slots/reclaim HTTP/1.1" 200 -
 [service-http] 127.0.0.1 "POST /admin/slots/bookings HTTP/1.1" 201 -
 [service-http] 127.0.0.1 "POST /admin/slots/reclaim HTTP/1.1" 200 -
-[service-http] 127.0.0.1 "GET /admin/slots/bookings/SLB-20261203-DF05CE33 HTTP/1.1" 200 -
-[service-http] 127.0.0.1 "POST /admin/slots/bookings/SLB-20261203-DF05CE33/confirm HTTP/1.1" 409 -
-[service-http] 127.0.0.1 "POST /admin/slots/bookings/SLB-20261203-DF05CE33/withdraw HTTP/1.1" 409 -
+[service-http] 127.0.0.1 "GET /admin/slots/bookings/SLB-20261203-2DA2B660 HTTP/1.1" 200 -
+[service-http] 127.0.0.1 "POST /admin/slots/bookings/SLB-20261203-2DA2B660/confirm HTTP/1.1" 409 -
+[service-http] 127.0.0.1 "POST /admin/slots/bookings/SLB-20261203-2DA2B660/withdraw HTTP/1.1" 409 -
 [service-http] 127.0.0.1 "POST /admin/slots/reclaim HTTP/1.1" 409 -
 [service-http] 127.0.0.1 "POST /admin/slots/reclaim HTTP/1.1" 409 -
 [service-http] 127.0.0.1 "POST /admin/slots/reclaim HTTP/1.1" 400 -
 [service-http] 127.0.0.1 "GET /admin/slots/holders?holder=holder-shop-1 HTTP/1.1" 200 -
 [service-http] 127.0.0.1 "POST /admin/slots/bookings HTTP/1.1" 201 -
-[service-http] 127.0.0.1 "POST /admin/slots/bookings/SLB-20261203-5CE7484D/withdraw HTTP/1.1" 200 -
+[service-http] 127.0.0.1 "POST /admin/slots/bookings/SLB-20261203-06C3586B/withdraw HTTP/1.1" 200 -
 [service-http] 127.0.0.1 "GET /admin/slots/holders?holder=holder-shop-1 HTTP/1.1" 200 -
 [service-http] 127.0.0.1 "GET /admin/slots/grants HTTP/1.1" 200 -
 [service-http] 127.0.0.1 "POST /admin/slots/bookings HTTP/1.1" 201 -
@@ -56,16 +56,16 @@
 [service-http] 127.0.0.1 "POST /admin/slots/reclaim HTTP/1.1" 200 -
 [service-http] 127.0.0.1 "POST /admin/slots/bookings HTTP/1.1" 409 -
 [service-http] 127.0.0.1 "GET /admin/slots/inventory?zone_id=zone-a&start=180&end=190 HTTP/1.1" 200 -
-{"type": "service_ready", "pid": 2532, "host": "127.0.0.1", "port": 41101, "url": "http://127.0.0.1:41101", "state_dir": "/workspace/mall-broadcast/run/slot-demo/service", "started_at": 1796271069.3323126}
+{"type": "service_ready", "pid": 1848, "host": "127.0.0.1", "port": 50941, "url": "http://127.0.0.1:50941", "state_dir": "/workspace/mall-broadcast/run/slot-demo/service", "started_at": 1796280060.9999504}
 [service-http] 127.0.0.1 "GET /health HTTP/1.1" 200 -
 [service-http] 127.0.0.1 "GET /health HTTP/1.1" 200 -
-[service-http] 127.0.0.1 "GET /admin/slots/bookings/SLB-20261203-17B82235 HTTP/1.1" 200 -
-[service-http] 127.0.0.1 "GET /admin/slots/bookings/SLB-20261203-DF05CE33 HTTP/1.1" 200 -
+[service-http] 127.0.0.1 "GET /admin/slots/bookings/SLB-20261203-F5E8C3DF HTTP/1.1" 200 -
+[service-http] 127.0.0.1 "GET /admin/slots/bookings/SLB-20261203-2DA2B660 HTTP/1.1" 200 -
 [service-http] 127.0.0.1 "POST /admin/slots/reclaim HTTP/1.1" 200 -
 [service-http] 127.0.0.1 "POST /admin/slots/initial HTTP/1.1" 201 -
 [service-http] 127.0.0.1 "POST /admin/slots/delegate HTTP/1.1" 201 -
 [service-http] 127.0.0.1 "GET /admin/slots/holders?holder=holder-investment-team HTTP/1.1" 200 -
 [service-http] 127.0.0.1 "POST /admin/notices HTTP/1.1" 201 -
-[service-http] 127.0.0.1 "POST /admin/notices/N-20261203-050C0925/permits HTTP/1.1" 201 -
+[service-http] 127.0.0.1 "POST /admin/notices/N-20261203-5C3F4710/permits HTTP/1.1" 201 -
 [service-http] 127.0.0.1 "GET /admin/overview HTTP/1.1" 200 -
 [service-http] 127.0.0.1 "GET /admin/request-log HTTP/1.1" 200 -

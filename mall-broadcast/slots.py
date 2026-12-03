@@ -64,7 +64,8 @@ CREATE TABLE IF NOT EXISTS slot_bookings (
     id TEXT PRIMARY KEY,
     holder TEXT NOT NULL,
     holder_name TEXT,
-    segments TEXT NOT NULL,             -- canonical JSON, may span zones/grants
+    segments TEXT NOT NULL,             -- canonical JSON, CURRENT schedule (moved by reschedules)
+    original_segments TEXT NOT NULL DEFAULT '[]',  -- immutable schedule captured at booking time
     status TEXT NOT NULL,               -- held | confirmed | cancelled
     note TEXT,
     operation_id TEXT NOT NULL,
@@ -192,6 +193,23 @@ class SlotStore:
     def available_segments(self, holder: str) -> list[dict[str, Any]]:
         """What the holder may still book or delegate: in hand, not passed on,
         not occupied by an active (held/confirmed) booking."""
+        result = self.usable_segments(holder)
+        for booking in self._active_bookings():
+            if booking["holder"] == holder:
+                result = iv.subtract(result, self._load_segments(booking["segments"]))
+        return result
+
+    def usable_segments(self, holder: str) -> list[dict[str, Any]]:
+        """Ranges the holder still retains the right to *use*: the effective
+        in-hand ranges minus ranges currently passed on through child
+        delegations.
+
+        Active bookings are intentionally NOT subtracted: a booking keeps
+        occupying its range while the holder retains the underlying use right,
+        and occupancy conflicts are judged separately (so a batch reschedule
+        may move one booking into a slot another booking frees in the same
+        batch).
+        """
         result = self.holder_segments(holder)
         for row in self._grants_of_holder(holder):
             children = self.conn.execute(
@@ -199,9 +217,6 @@ class SlotStore:
             ).fetchall()
             for child in children:
                 result = iv.subtract(result, self.effective_segments(child))
-        for booking in self._active_bookings():
-            if booking["holder"] == holder:
-                result = iv.subtract(result, self._load_segments(booking["segments"]))
         return result
 
     def available_in_grant(self, grant_row: sqlite3.Row) -> list[dict[str, Any]]:
@@ -379,10 +394,13 @@ class SlotStore:
             booking_id = new_id("SLB")
             ts = now()
             self.conn.execute(
-                "INSERT INTO slot_bookings(id,holder,holder_name,segments,status,note,operation_id,created_at) "
-                "VALUES(?,?,?,?,'held',?,?,?)",
+                "INSERT INTO slot_bookings(id,holder,holder_name,segments,original_segments,"
+                "status,note,operation_id,created_at) "
+                "VALUES(?,?,?,?,?,'held',?,?,?)",
                 (booking_id, holder, body.get("holder_name") or holder,
-                 json.dumps(segments, ensure_ascii=False), body.get("note"), operation_id, ts),
+                 json.dumps(segments, ensure_ascii=False),
+                 json.dumps(segments, ensure_ascii=False),
+                 body.get("note"), operation_id, ts),
             )
             self.conn.commit()
             row = self._booking_row(booking_id)
@@ -547,11 +565,20 @@ class SlotStore:
         }
 
     def booking_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
+        original: list[dict[str, Any]] = []
+        if "original_segments" in keys and row["original_segments"]:
+            original = self._load_segments(row["original_segments"])
+        else:
+            # Rows created before the reschedule feature: the original schedule
+            # equals the current one at the time the column is backfilled.
+            original = self._load_segments(row["segments"])
         return {
             "booking_id": row["id"],
             "holder": row["holder"],
             "holder_name": row["holder_name"],
             "segments": self._load_segments(row["segments"]),
+            "original_segments": original,
             "status": row["status"],
             "note": row["note"],
             "created_at": row["created_at"],

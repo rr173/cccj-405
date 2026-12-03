@@ -160,12 +160,21 @@ CREATE TABLE IF NOT EXISTS http_requests (
 );
 """
 
-# Columns added for contract billing.  SQLite ALTER TABLE keeps existing
-# databases (e.g. the run/demo state) usable across service restarts.
+# Columns added for contract billing and batch rescheduling.  SQLite ALTER
+# TABLE keeps existing databases (e.g. the run/demo state) usable across
+# service restarts.
 MIGRATIONS = (
     ("grants", "booking_id", "ALTER TABLE grants ADD COLUMN booking_id TEXT"),
     ("sessions", "booking_id", "ALTER TABLE sessions ADD COLUMN booking_id TEXT"),
     ("sessions", "slot_minute", "ALTER TABLE sessions ADD COLUMN slot_minute INTEGER"),
+    # Batch rescheduling: immutable original booking schedule and the permit
+    # snapshots that implement continuous-retention license validity.
+    ("slot_bookings", "original_segments",
+     "ALTER TABLE slot_bookings ADD COLUMN original_segments TEXT NOT NULL DEFAULT '[]'"),
+    ("grants", "issued_booking_segments",
+     "ALTER TABLE grants ADD COLUMN issued_booking_segments TEXT"),
+    ("grants", "valid_booking_segments",
+     "ALTER TABLE grants ADD COLUMN valid_booking_segments TEXT"),
 )
 
 
@@ -213,6 +222,45 @@ class Store:
         # slot bookings.  Same lock and connection -> one serial acceptance
         # order across reports, exclusions and bill issuance.
         self.billing = BillingStore(self.conn, self.event, lock=self.write_lock)
+        # Batch rescheduling of confirmed bookings, on top of the slot domain.
+        # Same lock and connection -> reschedules linearise with playback
+        # starts, bookings, delegations and entitlement changes.
+        from reschedules import RescheduleStore
+        self.reschedules = RescheduleStore(
+            self.conn, self.event, self.slots, lock=self.write_lock)
+        # Backfill rescheduling columns for databases created before the
+        # feature; must run after every subsystem table exists.
+        self._backfill_reschedule_columns()
+        self.conn.commit()
+
+    def _backfill_reschedule_columns(self) -> None:
+        """Populate rescheduling columns added to pre-existing databases."""
+        # Bookings created before the feature: their original schedule is the
+        # schedule they currently hold.
+        for row in self.conn.execute(
+            "SELECT id, segments FROM slot_bookings WHERE original_segments IS NULL "
+            "OR original_segments = '' OR original_segments = '[]'"
+        ).fetchall():
+            self.conn.execute(
+                "UPDATE slot_bookings SET original_segments=segments WHERE id=?",
+                (row["id"],),
+            )
+        # Booking-bound permits issued before the feature: at feature rollout
+        # their valid range is exactly the booking schedule captured now, and
+        # future reschedules shrink it from there.
+        for row in self.conn.execute(
+            "SELECT id, booking_id FROM grants WHERE booking_id IS NOT NULL"
+        ).fetchall():
+            booking = self.conn.execute(
+                "SELECT segments FROM slot_bookings WHERE id=?", (row["booking_id"],)
+            ).fetchone()
+            if booking is None:
+                continue
+            self.conn.execute(
+                "UPDATE grants SET issued_booking_segments=?, valid_booking_segments=? "
+                "WHERE id=? AND issued_booking_segments IS NULL",
+                (booking["segments"], booking["segments"], row["id"]),
+            )
 
     def _apply_migrations(self) -> None:
         existing = {
@@ -303,6 +351,11 @@ class Store:
     def license_dict(self, row: sqlite3.Row) -> dict[str, Any]:
         notice = self.conn.execute("SELECT * FROM notices WHERE id=?", (row["notice_id"],)).fetchone()
         booking_id = row["booking_id"] if "booking_id" in row.keys() else None
+        keys = row.keys()
+        issued_segments = json.loads(row["issued_booking_segments"]) if (
+            "issued_booking_segments" in keys and row["issued_booking_segments"]) else None
+        valid_segments = json.loads(row["valid_booking_segments"]) if (
+            "valid_booking_segments" in keys and row["valid_booking_segments"]) else None
         return {
             "type": "mall-trial-play-license/v1",
             "license_id": row["license_id"],
@@ -320,6 +373,8 @@ class Store:
             "revocation_id": row["revocation_id"],
             "revoked_at": row["revoked_at"],
             "booking_id": booking_id,
+            "issued_booking_segments": issued_segments,
+            "valid_booking_segments": valid_segments,
         }
 
     def loan_dict(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -450,6 +505,11 @@ class Store:
 
         permits: list[dict[str, Any]] = []
         ts = now()
+        # The permit snapshots the booking schedule at issuance; the valid
+        # snapshot is later intersected with every accepted reschedule.
+        booking_snapshot_json = (
+            json.dumps(booking_segments, ensure_ascii=False) if booking_id is not None else None
+        )
         for zone_id in requested:
             self.require_zone(zone_id)
             grant_id = new_id("G")
@@ -458,10 +518,11 @@ class Store:
             expires_at = ts + ttl if ttl > 0 else None
             self.conn.execute(
                 "INSERT INTO grants(id,notice_id,zone_id,license_id,license_token,epoch,status,"
-                "play_seconds,issued_at,expires_at,booking_id) "
-                "VALUES(?,?,?,?,?,1,'issued',?,?,?,?)",
+                "play_seconds,issued_at,expires_at,booking_id,issued_booking_segments,"
+                "valid_booking_segments) "
+                "VALUES(?,?,?,?,?,1,'issued',?,?,?,?,?,?)",
                 (grant_id, notice_id, zone_id, license_id, token, play_seconds,
-                 ts, expires_at, booking_id),
+                 ts, expires_at, booking_id, booking_snapshot_json, booking_snapshot_json),
             )
             row = self.conn.execute("SELECT * FROM grants WHERE id=?", (grant_id,)).fetchone()
             license = self.license_dict(row)
@@ -693,9 +754,12 @@ class Store:
         if g["expires_at"] and now() > float(g["expires_at"]):
             raise ApiError(409, "LICENSE_EXPIRED", "试播许可已超过有效期")
 
-        # Contract-bound permits may only start inside the booking's covered
-        # zone/minute, judged on the server-side acceptance Unix minute with
-        # the booking's half-open [start, end) intervals.
+        # Contract-bound permits may only start inside the zone/minutes the
+        # permit is still valid for, judged on the server-side acceptance Unix
+        # minute with half-open [start, end) intervals.  The permit's valid
+        # snapshot starts as the booking schedule at issuance and is intersected
+        # with every later reschedule: minutes moved away (even if scheduled
+        # back later) require a newly issued permit.
         booking_id = g["booking_id"] if "booking_id" in g.keys() else None
         slot_minute: int | None = None
         if booking_id:
@@ -706,14 +770,19 @@ class Store:
                                "绑定的订位不存在或已不再是确认状态",
                                {"booking_id": booking_id})
             slot_minute = int(now() // 60)
-            segments = json.loads(booking["segments"])
+            if "valid_booking_segments" in g.keys() and g["valid_booking_segments"]:
+                permit_segments = json.loads(g["valid_booking_segments"])
+            else:
+                # Permits issued before the reschedule feature.
+                permit_segments = json.loads(booking["segments"])
             covered = iv.contains(
-                iv.filter_zone(segments, zone["id"]),
+                iv.filter_zone(permit_segments, zone["id"]),
                 [{"zone_id": zone["id"], "start": slot_minute, "end": slot_minute + 1}],
             )
             if not covered:
                 raise ApiError(409, "OUTSIDE_BOOKED_SLOT",
-                               "服务端受理开播的 Unix 分钟不在订位覆盖的分区/半开区间内",
+                               "服务端受理开播的 Unix 分钟不在该许可仍有效的分区/半开区间内"
+                               "（档期可能已被换档，移走后再排回须重新签发许可）",
                                {"booking_id": booking_id, "zone_id": zone["id"],
                                 "server_minute": slot_minute})
 
@@ -861,6 +930,7 @@ class Store:
             "slot_grants": slot_view["grants"],
             "slot_reclaims": slot_view["reclaims"],
             "slot_bookings": self.slots.list_bookings()["bookings"],
+            "slot_reschedules": self.reschedules.list_reschedules()["reschedules"],
             "ad_contracts": self.billing.list_contracts()["contracts"],
             "audit_exclusions": self.billing.list_exclusions()["exclusions"],
             "bills": self.billing.list_bills()["bills"],
@@ -1015,6 +1085,20 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     raise ApiError(400, "INVALID_WINDOW", "需要整数 start/end 分钟坐标") from exc
                 self._send_json(200, store.slots.inventory(zone_id, start, end))
+
+            # ---- Batch rescheduling of confirmed bookings -------------------
+            elif path == "/admin/slots/reschedules" and method == "POST":
+                self._send_json(201, store.reschedules.reschedule_batch(body))
+            elif path == "/admin/slots/reschedules" and method == "GET":
+                self._send_json(200, store.reschedules.list_reschedules())
+            elif (len(parts) == 4 and parts[:3] == ["admin", "slots", "reschedules"]
+                  and method == "GET"):
+                self._send_json(200, store.reschedules.get_reschedule(parts[3]))
+            elif (len(parts) == 5 and parts[:3] == ["admin", "slots", "bookings"]
+                  and parts[4] == "reschedules" and method == "GET"):
+                result = store.slots.get_booking(parts[3])
+                result["reschedules"] = store.reschedules.history_for_booking(parts[3])
+                self._send_json(200, result)
 
             # ---- Advertising-contract billing ------------------------------
             elif path == "/admin/contracts" and method == "POST":
