@@ -19,9 +19,10 @@
 
 ```bash
 cd /workspace/mall-broadcast
-./run_tests.sh        # 3 个服务协议集成测试，包括中断回报和重启持久化
-./run_demo.sh         # 完整顺序样例 + 60 项自动断言
-./run_slot_demo.sh    # 时段域 12 个单元测试 + 时段分配/转授/订位/收回 HTTP 样例 42 项断言
+./run_tests.sh         # 全部单元/集成测试：服务协议 4 个、时段域 12 个、合同结账域 7 个
+./run_demo.sh          # 完整顺序样例 + 60 项自动断言
+./run_slot_demo.sh     # 时段域 12 个单元测试 + 时段分配/转授/订位/收回 HTTP 样例 42 项断言
+./run_billing_demo.sh  # 合同结账域 7 个单元测试 + 合同结账 HTTP 样例 43 项断言
 ```
 
 最近一次完整运行结果：
@@ -282,6 +283,103 @@ Authorization: Bearer <admin-token>
 
 原通知试播与审计入口完全保留，`/admin/overview` 同时返回原通知数据与 `slot_grants`/`slot_reclaims`/`slot_bookings`，HTTP 请求审计仍写入 `http_requests`。
 
+## 按广告投放合同结账（合同、绑定许可、迟到回报、补差账单）
+
+在同一门店服务（同一 SQLite、同一 HTTP 进程、同一管理令牌与同一条进程级写锁）内新增合同结账域。商场向广告主（付款方）按**实际播完**的口播收费，再把款项结给提供时段的商户（订位持有人/收款方）。接收器断联时较早播放的现场回报可能晚到，因此结算不是一次性的：系统随时可从原始审计重算“当前应结”，每次出账只固定**本次差额**。
+
+### 合同条款（登记后固定）
+
+运营用管理令牌登记合同，指定：付款方 `payer`、一条**已有通知** `notice_id`、一组**已确认订位**、每笔订位的单次结算价 `unit_price_cents`（正整数分）以及整个合同最多付费次数 `max_paid_count`。订位只能归一份合同；登记后条款不可修改。
+
+```http
+POST /admin/contracts
+Authorization: Bearer <admin-token>
+{
+  "operation_id": "OP-CONTRACT-1",
+  "notice_id": "N-...",
+  "payer": "advertiser-acme",
+  "max_paid_count": 1,
+  "bookings": [
+    {"booking_id": "SLB-...", "unit_price_cents": 100},
+    {"booking_id": "SLB-...", "unit_price_cents": 200}
+  ]
+}
+```
+
+### 计费许可与服务端半开分钟校验
+
+要为合同内某笔订位计费，必须在**为该通知签发播放许可时**绑定这笔订位（`booking_id`）。绑定时校验：订位已确认、已登记进某份合同、该合同正是为当前通知登记、且订位覆盖许可的每个目标分区，否则整单拒绝。未绑定订位的试播许可与原有流程完全一致，永远不计费。
+
+```http
+POST /admin/notices/{notice_id}/permits
+{"zones": ["zone-a"], "play_seconds": 0.1, "booking_id": "SLB-..."}
+```
+
+绑定许可只能在该订位覆盖的分区和分钟开播：服务端受理 `/v1/receiver/start` 时取 Unix 分钟 `floor(server_time/60)`，要求半开区间 `[start, end)` 包含该分钟（即 `start <= minute < end`），否则返回 `409 OUTSIDE_BOOKED_SLOT`。会话固化开播时绑定的订位、分区与该服务端分钟，后续结算只用这些服务端事实，不接受接收器自报时间。
+
+### 入选规则（每次从原始审计确定性重算）
+
+1. 只有走现有流程拿到 **`completed` 播完审计**的绑定播放才有资格；未绑定、尚未回报、`interrupted` 中断的播放均不计费。
+2. 每笔订位的每个分区每分钟最多算一次：取仍符合条件的**最早一场**，先后按服务端开播时间、同一时刻按会话编号升序。
+3. 再按同一全局顺序取合同限额 `max_paid_count` 之内的场次。
+4. 财务可凭审计号和原因把误报排除出结算（`POST /admin/audits/{audit_no}/exclude`）；原始播放审计行**不删除不改写**，仍可凭审计号查询，并带排除标记。
+5. 晚到的回报或误报排除会改变其他订位获得的付费次数——这正是重算而不是追加的原因。
+
+### 账单：固定本次差额，冲回与补记并列
+
+财务工作台 `GET /admin/settlement/workspace` 返回三块内容：
+
+- `current_due`：当前应结明细（重算结果）；
+- `posted`：已入账明细（重放全部历史账单得到的净状态）；
+- `pending_delta`：待补差额，每行带正负号金额。
+
+确认出账 `POST /admin/settlement/bills` 把本次差额固定成一张**不可变快照账单**，每行列出付款方、收款方、订位、分区、分钟、审计号和带正负号的金额：
+
+- 原本已入账的场次被**挤出**限额：下一单列出冲回行（负金额）；
+- 同一槽位（订位/分区/分钟）**换成其他审计**：先冲回旧明细再补记新明细；
+- 误报**排除**：冲回对应行，名额按重算顺序交给其他场次；
+- 即使冲回与补记总金额正好相抵（账单 `total_amount_cents = 0`），两行也照样列出；
+- 没有差额时不生成新账单（返回 `created=false`，不计编号）。
+
+已出账单可按编号 `GET /admin/settlement/bills/{bill_id}` 重查，内容永远保持出账当时的样子，不会被后续冲回改写。每笔款对应的现场凭证可用 `GET /admin/audits/{audit_no}` 反查：原始审计、会话与事实哈希、绑定订位/合同、排除记录以及引用该审计的全部账单行。
+
+### 幂等、并发与持久化
+
+所有财务写操作（登记合同、排除误报、确认出账）都要求 `operation_id`：同编号同内容重送返回首次办理结果（响应带 `"idempotent": true`，合同的订位数组顺序不同也算同内容）；同编号异参复用返回 `409 OPERATION_ID_CONFLICT`。回报、误报排除和出账共用服务的进程级写锁与单连接事务，因此总能按**一次完整的受理先后关系**解释。全部状态在响应前落盘 SQLite，重启后账单、排除记录、合同条款和幂等表都在，可继续查询和补差。
+
+### HTTP 接口一览（管理令牌）
+
+| 方法与路径 | 作用 |
+| --- | --- |
+| `POST /admin/contracts` | 登记投放合同（条款固定，订位唯一归属） |
+| `GET  /admin/contracts` / `GET /admin/contracts/{id}` | 合同清单 / 单笔合同（含收款方与单价） |
+| `POST /admin/notices/{id}/permits` | 原有签许可，新增可选 `booking_id` 绑定 |
+| `POST /admin/audits/{audit_no}/exclude` | 凭审计号+原因排除误报，原始审计保留 |
+| `GET  /admin/audits/{audit_no}` | 现场凭证：审计、会话、订位/合同、排除与账单引用 |
+| `GET  /admin/audit-exclusions` | 全部误报排除记录 |
+| `GET  /admin/settlement/workspace` | 当前应结、已入账、待补差额与合计 |
+| `POST /admin/settlement/bills` | 确认出账（无差额则不建单） |
+| `GET  /admin/settlement/bills` / `GET /admin/settlement/bills/{id}` | 账单清单 / 按编号重查不可变快照 |
+
+`billing_demo.py` 是可直接运行的真实 HTTP 顺序样例（自动起停服务，产物在 `run/billing-demo/`，断言记录在 `billing-demo-result.json`），覆盖的主线就是题目要求的**迟到回报把一个付费名额移到另一笔订位**：
+
+1. 乙区一场播放先开播但接收器断联，回报未到；甲区一场后开播先拿到 `completed` 审计。合同限额为 1，第一单结甲区订位 100 分。
+2. 乙区迟到回报到达并被现有审计流程受理：重算发现乙区开播更早，唯一付费名额移交给乙区订位；下一单列出冲回甲区 −100 与补记乙区 +200 两行。
+3. 乙区审计被财务以误报排除（原始审计仍可查），名额移回甲区；再制造同槽位换审计，得到一张总额为 0 但仍含冲回+补记两行的账单。
+4. 并发回报/排除/出账、服务重启后重放业务请求号、审计号反查现场凭证、未绑定与中断播放不计费等均有断言。
+
+```bash
+./run_billing_demo.sh   # 合同域 7 个单元测试 + HTTP 顺序样例 43 项断言
+```
+
+最近一次完整运行结果：
+
+```text
+Ran 7 tests ... OK
+RESULT 0 43 43 0
+全部广告合同结账断言通过。
+```
+
 ## 代码文件
 
 | 文件 | 作用 |
@@ -289,16 +387,20 @@ Authorization: Bearer <admin-token>
 | `protocol.py` | ID、时间、JSON 规范化、SHA-256、原子写文件和 API 错误 |
 | `intervals.py` | 整数分钟半开区间的稀疏集合运算（规范化/并/交/差/包含），只按边界展开 |
 | `slots.py` | 时段域：初始分配、多层转授、整单订位、撤单/确认、带权属与订位语义的收回、幂等与查询 |
-| `service.py` | HTTP 服务、SQLite 持久化、许可/会话/审计/撤销/营业状态 API 与时段 API |
+| `billing.py` | 合同结账域：合同登记、误报排除、应结重算（槽位去重+合同限额）、差额账单与不可变快照、幂等与凭证查询 |
+| `service.py` | HTTP 服务、SQLite 持久化、许可/会话/审计/撤销/营业状态 API、时段 API 与合同结账 API（含订位绑定与半开分钟校验） |
 | `slot_demo.py` | 时段分配/转授/订位/收回的真实 HTTP 顺序样例与 42 项断言 |
+| `billing_demo.py` | 广告合同结账的真实 HTTP 顺序样例与 43 项断言（含迟到回报移动付费名额） |
+| `simulate.py` | 编排全部进程、时序、场景和 59 项断言 |
+| `tests/test_service_flow.py` | 中断回报、撤销阻断、已开始会话保护、重启持久化与绑定许可/分钟校验测试 |
 | `tests/test_slots.py` | 区间运算与时段域（收回层级、确认占用、held 整笔取消、来源隔离、幂等）单元测试 |
+| `tests/test_billing.py` | 合同结账域（资格判定、槽位去重、限额、迟到回报/排除重排、差额账单、幂等）单元测试 |
 | `link_gate.py` | 每个接收器一条的 TCP 转发闸门，支持 `down`/`up`/`status` |
 | `receiver.py` | 独立接收器进程、stdin JSON 命令、本地事实、inbox、能力到期监视和回报 |
-| `simulate.py` | 编排全部进程、时序、场景和 59 项断言 |
-| `tests/test_service_flow.py` | 中断回报、撤销阻断、已开始会话保护和重启持久化测试 |
 | `run_demo.sh` | 一键完整演示 |
 | `run_slot_demo.sh` | 一键时段单元测试 + HTTP 样例 |
-| `run_tests.sh` | 一键运行集成测试 |
+| `run_billing_demo.sh` | 一键合同结账单元测试 + HTTP 样例 |
+| `run_tests.sh` | 一键运行全部三个测试套件 |
 
 ## 手动启动组件
 

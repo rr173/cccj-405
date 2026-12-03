@@ -39,6 +39,8 @@ from protocol import (  # noqa: E402
     sha256_hex,
 )
 from slots import SlotStore  # noqa: E402
+from billing import BillingStore  # noqa: E402
+import intervals as iv  # noqa: E402
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -158,6 +160,14 @@ CREATE TABLE IF NOT EXISTS http_requests (
 );
 """
 
+# Columns added for contract billing.  SQLite ALTER TABLE keeps existing
+# databases (e.g. the run/demo state) usable across service restarts.
+MIGRATIONS = (
+    ("grants", "booking_id", "ALTER TABLE grants ADD COLUMN booking_id TEXT"),
+    ("sessions", "booking_id", "ALTER TABLE sessions ADD COLUMN booking_id TEXT"),
+    ("sessions", "slot_minute", "ALTER TABLE sessions ADD COLUMN slot_minute INTEGER"),
+)
+
 
 class Store:
     def __init__(self, state_dir: str | Path, admin_token: str, zone_tokens: dict[str, str]):
@@ -175,6 +185,7 @@ class Store:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(SCHEMA)
+        self._apply_migrations()
         self.conn.commit()
         try:
             self.db_path.chmod(0o600)
@@ -198,6 +209,20 @@ class Store:
         # Future broadcast-slot allocation/delegation/booking subsystem.
         # Shares the host write lock and SQLite connection.
         self.slots = SlotStore(self.conn, self.event, lock=self.write_lock)
+        # Advertising-contract billing on top of notices, permits, audits and
+        # slot bookings.  Same lock and connection -> one serial acceptance
+        # order across reports, exclusions and bill issuance.
+        self.billing = BillingStore(self.conn, self.event, lock=self.write_lock)
+
+    def _apply_migrations(self) -> None:
+        existing = {
+            r["name"]: {col["name"] for col in self.conn.execute(f"PRAGMA table_info({r['name']})")}
+            for r in self.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        for table, column, ddl in MIGRATIONS:
+            if table in existing and column not in existing[table]:
+                self.conn.execute(ddl)
 
     def close(self) -> None:
         try:
@@ -277,6 +302,7 @@ class Store:
 
     def license_dict(self, row: sqlite3.Row) -> dict[str, Any]:
         notice = self.conn.execute("SELECT * FROM notices WHERE id=?", (row["notice_id"],)).fetchone()
+        booking_id = row["booking_id"] if "booking_id" in row.keys() else None
         return {
             "type": "mall-trial-play-license/v1",
             "license_id": row["license_id"],
@@ -293,6 +319,7 @@ class Store:
             "status": row["status"],
             "revocation_id": row["revocation_id"],
             "revoked_at": row["revoked_at"],
+            "booking_id": booking_id,
         }
 
     def loan_dict(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -331,6 +358,8 @@ class Store:
             "fact_sha256": row["fact_sha256"],
             "audit_no": row["audit_no"],
             "capacity_loan_id": row["capacity_loan_id"],
+            "booking_id": row["booking_id"] if "booking_id" in row.keys() else None,
+            "slot_minute": row["slot_minute"] if "slot_minute" in row.keys() else None,
         }
 
     def audit_dict(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -383,6 +412,42 @@ class Store:
         if ttl < 0 or play_seconds <= 0 or play_seconds > 300:
             raise ApiError(400, "INVALID_DURATION", "时长参数非法")
 
+        # Optional booking binding: billing a contracted booking is only
+        # possible through a permit bound to it at issuance.  Unbound permits
+        # keep the original trial-playback behaviour unchanged.
+        booking_id = body.get("booking_id")
+        booking_segments: list[dict[str, Any]] = []
+        if booking_id is not None:
+            booking = self.conn.execute(
+                "SELECT * FROM slot_bookings WHERE id=?", (booking_id,)).fetchone()
+            if booking is None:
+                raise ApiError(404, "BOOKING_NOT_FOUND", f"订位不存在: {booking_id}")
+            if booking["status"] != "confirmed":
+                raise ApiError(409, "BOOKING_NOT_CONFIRMED",
+                               "只有已正式确认的订位可以绑定播放许可",
+                               {"booking_id": booking_id, "status": booking["status"]})
+            contract_b = self.conn.execute(
+                "SELECT c.notice_id, c.id FROM ad_contract_bookings cb "
+                "JOIN ad_contracts c ON c.id=cb.contract_id WHERE cb.booking_id=?",
+                (booking_id,),
+            ).fetchone()
+            if contract_b is None:
+                raise ApiError(409, "BOOKING_NOT_CONTRACTED",
+                               "订位尚未登记进任何投放合同，不能绑定计费许可",
+                               {"booking_id": booking_id})
+            if contract_b["notice_id"] != notice_id:
+                raise ApiError(409, "BOOKING_CONTRACT_NOTICE_MISMATCH",
+                               "订位所属合同不是为该通知登记的",
+                               {"booking_id": booking_id, "notice_id": notice_id,
+                                "contract_notice_id": contract_b["notice_id"]})
+            booking_segments = json.loads(booking["segments"])
+            covered_zones = {s["zone_id"] for s in booking_segments}
+            uncovered = [z for z in requested if z not in covered_zones]
+            if uncovered:
+                raise ApiError(400, "BOOKING_ZONE_NOT_COVERED",
+                               "订位不覆盖许可的目标分区，整单拒绝",
+                               {"booking_id": booking_id, "uncovered_zones": uncovered})
+
         permits: list[dict[str, Any]] = []
         ts = now()
         for zone_id in requested:
@@ -393,8 +458,10 @@ class Store:
             expires_at = ts + ttl if ttl > 0 else None
             self.conn.execute(
                 "INSERT INTO grants(id,notice_id,zone_id,license_id,license_token,epoch,status,"
-                "play_seconds,issued_at,expires_at) VALUES(?,?,?,?,?,1,'issued',?,?,?)",
-                (grant_id, notice_id, zone_id, license_id, token, play_seconds, ts, expires_at),
+                "play_seconds,issued_at,expires_at,booking_id) "
+                "VALUES(?,?,?,?,?,1,'issued',?,?,?,?)",
+                (grant_id, notice_id, zone_id, license_id, token, play_seconds,
+                 ts, expires_at, booking_id),
             )
             row = self.conn.execute("SELECT * FROM grants WHERE id=?", (grant_id,)).fetchone()
             license = self.license_dict(row)
@@ -626,6 +693,30 @@ class Store:
         if g["expires_at"] and now() > float(g["expires_at"]):
             raise ApiError(409, "LICENSE_EXPIRED", "试播许可已超过有效期")
 
+        # Contract-bound permits may only start inside the booking's covered
+        # zone/minute, judged on the server-side acceptance Unix minute with
+        # the booking's half-open [start, end) intervals.
+        booking_id = g["booking_id"] if "booking_id" in g.keys() else None
+        slot_minute: int | None = None
+        if booking_id:
+            booking = self.conn.execute(
+                "SELECT * FROM slot_bookings WHERE id=?", (booking_id,)).fetchone()
+            if booking is None or booking["status"] != "confirmed":
+                raise ApiError(409, "BOOKING_NOT_AVAILABLE",
+                               "绑定的订位不存在或已不再是确认状态",
+                               {"booking_id": booking_id})
+            slot_minute = int(now() // 60)
+            segments = json.loads(booking["segments"])
+            covered = iv.contains(
+                iv.filter_zone(segments, zone["id"]),
+                [{"zone_id": zone["id"], "start": slot_minute, "end": slot_minute + 1}],
+            )
+            if not covered:
+                raise ApiError(409, "OUTSIDE_BOOKED_SLOT",
+                               "服务端受理开播的 Unix 分钟不在订位覆盖的分区/半开区间内",
+                               {"booking_id": booking_id, "zone_id": zone["id"],
+                                "server_minute": slot_minute})
+
         loan_row = None
         loan_id = None
         if body.get("capacity_token"):
@@ -648,9 +739,10 @@ class Store:
         deadline = ts + authorized_seconds
         self.conn.execute(
             "INSERT INTO sessions(id,grant_id,notice_id,zone_id,license_id,status,clip_seconds,"
-            "authorized_seconds,started_at,deadline_at,capacity_loan_id) VALUES(?,?,?,?,?,'started',?,?,?,?,?)",
+            "authorized_seconds,started_at,deadline_at,capacity_loan_id,booking_id,slot_minute) "
+            "VALUES(?,?,?,?,?,'started',?,?,?,?,?,?,?)",
             (sid, g["id"], g["notice_id"], zone["id"], g["license_id"], clip_seconds,
-             authorized_seconds, ts, deadline, loan_id),
+             authorized_seconds, ts, deadline, loan_id, booking_id, slot_minute),
         )
         self.conn.execute("UPDATE grants SET status='started',started_session_id=? WHERE id=?", (sid, g["id"]))
         if loan_row is not None:
@@ -662,8 +754,13 @@ class Store:
         srow = self.conn.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
         result = self.session_dict(srow)
         result["server_time"] = ts
+        result["booking_id"] = booking_id
+        result["slot_minute"] = slot_minute
         self.event("PLAYBACK_STARTED", sid, {"notice_id": g["notice_id"], "zone_id": zone["id"],
-                                             "license_id": g["license_id"], "capacity_loan_id": loan_id})
+                                             "license_id": g["license_id"],
+                                             "capacity_loan_id": loan_id,
+                                             "booking_id": booking_id,
+                                             "slot_minute": slot_minute})
         return result
 
     def report_playback(self, zone: sqlite3.Row, sid: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -764,6 +861,9 @@ class Store:
             "slot_grants": slot_view["grants"],
             "slot_reclaims": slot_view["reclaims"],
             "slot_bookings": self.slots.list_bookings()["bookings"],
+            "ad_contracts": self.billing.list_contracts()["contracts"],
+            "audit_exclusions": self.billing.list_exclusions()["exclusions"],
+            "bills": self.billing.list_bills()["bills"],
         }
 
 
@@ -860,13 +960,14 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/admin/"):
             if not store.verify_admin(self._bearer()):
                 raise ApiError(401, "ADMIN_UNAUTHORIZED", "管理令牌无效")
+            parts = path.strip("/").split("/")
             if path == "/admin/overview" and method == "GET":
                 self._send_json(200, store.overview())
             elif path == "/admin/request-log" and method == "GET":
                 self._send_json(200, {"ok": True, "requests": store.http_log()})
             elif path == "/admin/notices" and method == "POST":
                 self._send_json(201, {"ok": True, "notice": store.create_notice(body)})
-            elif len(parts := path.strip("/").split("/")) == 4 and parts[:2] == ["admin", "notices"] and parts[3] == "permits" and method == "POST":
+            elif len(parts) == 4 and parts[:2] == ["admin", "notices"] and parts[3] == "permits" and method == "POST":
                 self._send_json(201, {"ok": True, "permits": store.issue_permits(parts[2], body)})
             elif len(parts) == 4 and parts[:2] == ["admin", "notices"] and parts[3] == "preload" and method == "POST":
                 self._send_json(201, {"ok": True, "bundle": store.create_preload_bundle(parts[2], body)})
@@ -886,7 +987,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(201, store.slots.delegate(body))
             elif path == "/admin/slots/bookings" and method == "POST":
                 self._send_json(201, store.slots.book(body))
-            elif len(parts := path.strip("/").split("/")) == 5 and parts[:3] == ["admin", "slots", "bookings"] and parts[4] == "withdraw" and method == "POST":
+            elif len(parts) == 5 and parts[:3] == ["admin", "slots", "bookings"] and parts[4] == "withdraw" and method == "POST":
                 self._send_json(200, store.slots.withdraw(parts[3], body))
             elif len(parts) == 5 and parts[:3] == ["admin", "slots", "bookings"] and parts[4] == "confirm" and method == "POST":
                 self._send_json(200, store.slots.confirm(parts[3], body))
@@ -914,6 +1015,31 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     raise ApiError(400, "INVALID_WINDOW", "需要整数 start/end 分钟坐标") from exc
                 self._send_json(200, store.slots.inventory(zone_id, start, end))
+
+            # ---- Advertising-contract billing ------------------------------
+            elif path == "/admin/contracts" and method == "POST":
+                self._send_json(201, store.billing.register_contract(body))
+            elif path == "/admin/contracts" and method == "GET":
+                self._send_json(200, store.billing.list_contracts())
+            elif len(parts) == 3 and parts[:2] == ["admin", "contracts"] and method == "GET":
+                self._send_json(200, store.billing.get_contract(parts[2]))
+            elif (len(parts) == 4
+                  and parts[:2] == ["admin", "audits"] and parts[3] == "exclude" and method == "POST"):
+                self._send_json(200, store.billing.exclude_audit(parts[2], body))
+            elif len(parts) == 3 and parts[:2] == ["admin", "audits"] and method == "GET":
+                self._send_json(200, store.billing.get_audit_evidence(parts[2]))
+            elif path == "/admin/audit-exclusions" and method == "GET":
+                self._send_json(200, store.billing.list_exclusions())
+            elif path == "/admin/settlement/workspace" and method == "GET":
+                self._send_json(200, store.billing.workspace())
+            elif path == "/admin/settlement/bills" and method == "POST":
+                result = store.billing.issue_bill(body)
+                self._send_json(201 if result.get("created") else 200, result)
+            elif path == "/admin/settlement/bills" and method == "GET":
+                self._send_json(200, store.billing.list_bills())
+            elif (len(parts) == 4
+                  and parts[:3] == ["admin", "settlement", "bills"] and method == "GET"):
+                self._send_json(200, store.billing.get_bill(parts[3]))
             else:
                 raise ApiError(404, "ADMIN_ROUTE_NOT_FOUND", f"未知管理路由: {method} {path}")
             return

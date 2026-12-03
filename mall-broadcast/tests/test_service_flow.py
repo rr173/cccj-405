@@ -129,6 +129,80 @@ class ServiceProtocolTests(unittest.TestCase):
         self.assertEqual(len(overview_after["notices"]), len(overview_before["notices"]))
         self.assertEqual(len(overview_after["audits"]), len(overview_before["audits"]))
 
+    # ------------------------------------------------- contract billing paths
+    def _contracted_booking(self, notice: dict, holder: str, start: int, end: int,
+                            price: int = 100) -> tuple[dict, dict]:
+        self.client.post("/admin/slots/initial", {
+            "operation_id": f"OP-ROOT-{uuid.uuid4().hex[:8]}",
+            "holder": holder,
+            "segments": [{"zone_id": "zone-a", "start": start, "end": end}],
+        })
+        booking = self.client.post("/admin/slots/bookings", {
+            "operation_id": f"OP-BK-{uuid.uuid4().hex[:8]}", "holder": holder,
+            "segments": [{"zone_id": "zone-a", "start": start, "end": end}],
+        })["booking"]
+        self.client.post(f"/admin/slots/bookings/{booking['booking_id']}/confirm",
+                         {"operation_id": f"OP-CF-{uuid.uuid4().hex[:8]}"})
+        contract = self.client.post("/admin/contracts", {
+            "operation_id": f"OP-CT-{uuid.uuid4().hex[:8]}",
+            "notice_id": notice["id"], "payer": "advertiser",
+            "max_paid_count": 5,
+            "bookings": [{"booking_id": booking["booking_id"],
+                          "unit_price_cents": price}],
+        })["contract"]
+        return booking, contract
+
+    def test_booking_bound_permit_and_half_open_minute_check(self) -> None:
+        import time as _time
+        notice = self.client.post(
+            "/admin/notices",
+            {"title": "合同测试", "text": "合同绑定许可测试文本",
+             "zones": ["zone-a"]},
+        )["notice"]
+        minute = int(_time.time() // 60)
+        # A booking covering the current minute with a half-open window.
+        booking, _contract = self._contracted_booking(
+            notice, "holder-bound-test", minute, minute + 60)
+        # And one whose window ended before now.
+        past, _ = self._contracted_booking(
+            notice, "holder-past-test", minute - 120, minute - 60, price=50)
+
+        valid = self.client.post(
+            f"/admin/notices/{notice['id']}/permits",
+            {"zones": ["zone-a"], "play_seconds": 0.1,
+             "booking_id": booking["booking_id"]},
+        )["permits"][0]["license"]
+        self.assertEqual(valid["booking_id"], booking["booking_id"])
+        session = self.client.post(
+            "/v1/receiver/start",
+            {"license_token": valid["license_token"]},
+            token=self.zone_tokens["zone-a"],
+        )["session"]
+        self.assertEqual(session["booking_id"], booking["booking_id"])
+        self.assertEqual(session["slot_minute"], minute)
+
+        expired = self.client.post(
+            f"/admin/notices/{notice['id']}/permits",
+            {"zones": ["zone-a"], "play_seconds": 0.1,
+             "booking_id": past["booking_id"]},
+        )["permits"][0]["license"]
+        with self.assertRaises(ServiceError) as ctx:
+            self.client.post(
+                "/v1/receiver/start",
+                {"license_token": expired["license_token"]},
+                token=self.zone_tokens["zone-a"],
+            )
+        self.assertEqual(ctx.exception.code, "OUTSIDE_BOOKED_SLOT")
+
+        # An unbound permit on the same notice still starts normally.
+        _n2, unbound = self._notice_and_license("未绑定试播回归文本")
+        trial = self.client.post(
+            "/v1/receiver/start",
+            {"license_token": unbound["license_token"]},
+            token=self.zone_tokens["zone-a"],
+        )["session"]
+        self.assertIsNone(trial["booking_id"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
